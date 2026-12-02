@@ -56,6 +56,7 @@ plt.rcParams.update({
     "axes.titlesize": 18,
 })
 from matplotlib.ticker import MultipleLocator, MaxNLocator
+from holography_slice_report import SliceSection, save_slice_report
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from datetime import datetime, timedelta
 from scipy.optimize import curve_fit
@@ -198,6 +199,7 @@ parser.add_argument(
 parser.add_argument(
     "--slice-beam", "--beam-slice", dest="slice_beam", action="store_true",
     help="Az・El両方向の断面を上段:振幅(dB)・下段:位相でslice/の方向別ディレクトリに出力する。\n"
+         "全断面はpdf/slice_report.pdfにもまとめる。\n"
          "実測セルの格子平均を使用し、振幅は全測定点の最大値を0 dBとする。",
 )
 parser.add_argument("--scan-axis", choices=("az", "el"), default="az",
@@ -209,7 +211,8 @@ parser.add_argument(
 parser.add_argument(
     "--slice-aperture",
     action="store_true",
-    help="開口面の全スライスとマップ＋XY断面図を出力する。個別スライスの振幅は各断面の最大値、\n"
+    help="開口面の全スライスとマップ＋XY断面図を出力する。全断面はpdf/slice_report.pdfにもまとめる。\n"
+         "個別スライスの振幅は各断面の最大値、\n"
          "マップ＋断面図は開口面全体の最大値を0 dBとする。",
 )
 parser.add_argument(
@@ -220,6 +223,7 @@ parser.add_argument(
 parser.add_argument(
     "--slice-aperture-amp", action="store_true",
     help="開口面振幅(dB)の全スライスと中心・開口半径の約半分の位置の断面比較を出力する。\n"
+         "全断面はpdf/slice_report.pdfにもまとめる。\n"
          "各断面の規格化・平滑化は行わない。--slice-apertureにも含まれる。",
 )
 parser.add_argument("--beam-excess-db", type=float, default=8.0,
@@ -540,6 +544,30 @@ def shade_aperture_slice_center(ax, fixed_coordinate, center_size=3.0):
     half_width = center_size / 2
     if abs(fixed_coordinate) <= half_width:
         ax.axvspan(-half_width, half_width, color="0.85", zorder=0)
+
+
+def draw_aperture_slice(axes, coord, linear, phase, fixed_coord, axis_name, diameter, db_min, slice_range):
+    finite = linear[np.isfinite(linear)]
+    reference = np.max(finite) if finite.size else np.nan
+    with np.errstate(divide="ignore", invalid="ignore"):
+        amplitude_db = amplitude_to_db(linear, reference)
+    axes[0].plot(coord, np.where(np.isfinite(amplitude_db), amplitude_db, np.nan),
+                 "o-", color="black", markersize=3, linewidth=1.2)
+    axes[0].set_ylabel("Amplitude [dB]")
+    axes[0].set_ylim(db_min, 2)
+    axes[0].yaxis.set_major_locator(MultipleLocator(10))
+    axes[1].plot(coord, phase, "o-", color="black", markersize=3, linewidth=1.2)
+    axes[1].axhline(0, color="black", linewidth=0.8, linestyle="--")
+    axes[1].set_xlabel(f"{axis_name.lower()} [m]")
+    axes[1].set_ylabel("Phase [deg]")
+    axes[1].set_ylim(-180, 180)
+    axes[1].yaxis.set_major_locator(MultipleLocator(100))
+    for ax in axes:
+        shade_aperture_slice_center(ax, fixed_coord)
+        draw_aperture_radius_lines(ax, diameter, fixed_coord)
+        limit = 20.0 if slice_range is None else slice_range
+        ax.set_xlim(-limit, limit)
+        ax.grid(True, linestyle="--", alpha=0.5)
 
 
 def save_aperture_amplitude_slices(x_axis, y_axis, field, diameter, center_size,
@@ -1273,6 +1301,20 @@ np.savez_compressed(os.path.join(OUT_DIR, "gridding_diagnostic.npz"), count=coun
 beam_grid_amp = np.abs(beam_grid)
 
 
+def draw_beam_slice(axes, coord, amp_db, phase_deg, valid, axis_name):
+    for ax, values in zip(axes, (amp_db, phase_deg)):
+        ax.plot(coord, np.where(valid, values, np.nan),
+                "o-", color="black", markersize=3, linewidth=1.0)
+        ax.grid(True, linestyle="--", alpha=0.5)
+    axes[0].set_ylabel("Amplitude [dB]")
+    axes[0].set_ylim(DB_MIN, 2.0)
+    axes[0].yaxis.set_major_locator(MultipleLocator(10))
+    axes[1].set_xlabel(f"{axis_name} offset [arcmin]")
+    axes[1].set_ylabel("Phase [deg]")
+    axes[1].set_ylim(-180, 180)
+    axes[1].yaxis.set_major_locator(MultipleLocator(100))
+
+
 def save_bidirectional_beam_slices(beam, occupied, az_axis, el_axis,
                                    reference, output_dir):
     """Plot both native-grid directions, leaving unmeasured cells as gaps."""
@@ -1291,12 +1333,7 @@ def save_bidirectional_beam_slices(beam, occupied, az_axis, el_axis,
             if not np.any(valid[index]):
                 continue
             fig, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True)
-            for ax, values in zip(axes, (amp[index], phase[index])):
-                ax.plot(coord, np.where(valid[index], values, np.nan),
-                        "o-", color="black", markersize=3, linewidth=1.0)
-                ax.grid(True, linestyle="--", alpha=0.5)
-            axes[1].set_xlabel(f"{axis_name} offset [arcmin]")
-            axes[1].set_ylabel("Phase [deg]")
+            draw_beam_slice(axes, coord, amp[index], phase[index], valid[index], axis_name)
             format_field_slice_figure(fig, axes, DB_MIN)
             label = f"{fixed_name}{index:03d}_{fixed:+.3f}arcmin"
             label = label.replace("+", "p").replace("-", "m").replace(".", "_")
@@ -1852,25 +1889,8 @@ if GENERATE_APERTURE_SLICES:
     ):
         fig, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True)
         linear = aperture_amp[index, :] if prefix == 'Y' else aperture_amp[:, index]
-        finite = linear[np.isfinite(linear)]
-        reference = np.max(finite) if finite.size else np.nan
-        with np.errstate(divide='ignore', invalid='ignore'):
-            amplitude_db_slice = amplitude_to_db(linear, reference)
-        axes[0].plot(coord, np.where(np.isfinite(amplitude_db_slice), amplitude_db_slice, np.nan),
-                     'o-', color='black', markersize=3, linewidth=1.2)
-        axes[0].set_ylabel("Amplitude [dB]")
-        axes[0].set_ylim(DB_MIN, 2)
-        axes[1].plot(coord, values, 'o-', color='black', markersize=3, linewidth=1.2)
-        axes[1].axhline(0, color='black', linewidth=0.8, linestyle='--')
-        axes[1].set_xlabel(f"{'x' if prefix == 'Y' else 'y'} [m]")
-        axes[1].set_ylabel("Phase [deg]")
-        axes[1].set_ylim(-180, 180)
-        for ax in axes:
-            shade_aperture_slice_center(ax, fixed_coord)
-            draw_aperture_radius_lines(ax, D, fixed_coord)
-            limit = 20.0 if APERTURE_SLICE_RANGE_M is None else APERTURE_SLICE_RANGE_M
-            ax.set_xlim(-limit, limit)
-            ax.grid(True, linestyle='--', alpha=0.5)
+        draw_aperture_slice(axes, coord, linear, values, fixed_coord, "X" if prefix == "Y" else "Y",
+                            D, DB_MIN, APERTURE_SLICE_RANGE_M)
         filename = f"slice_{prefix}{index:02d}_{fixed_coord:+.2f}m.png".replace("+", "p").replace("-", "m")
         format_field_slice_figure(fig, axes, DB_MIN)
         save_figure(fig, os.path.join(output_dir, filename), dpi=150)
@@ -1895,6 +1915,58 @@ if GENERATE_APERTURE_SLICES:
     fig.tight_layout()
     save_figure(fig, os.path.join(OUT_DIR, "aperture_phase_slices_summary.png"), dpi=150)
     plt.close(fig)
+
+# =========================
+# 全断面の複数ページPDF（測定済みのビームセルと開口面の実格子）
+# =========================
+def beam_report_section(axis_name, coord, fixed_axis, amp_db, phase_deg, occupied):
+    indices = np.flatnonzero(np.any(occupied, axis=1))
+    fixed_name = "El" if axis_name == "Az" else "Az"
+
+    def plot(axes, index):
+        native_index = indices[index]
+        draw_beam_slice(axes, coord, amp_db[native_index], phase_deg[native_index],
+                        occupied[native_index], axis_name)
+
+    return SliceSection(f"Beam slices along {axis_name}", f"{fixed_name} offset", "arcmin",
+                        fixed_axis[indices], plot)
+
+
+def aperture_report_section(axis_name, coord, fixed_axis, amp, phase, diameter):
+    indices = np.flatnonzero(np.abs(fixed_axis) < diameter / 2)
+    fixed_name = "Y" if axis_name == "X" else "X"
+
+    def plot(axes, index):
+        native_index = indices[index]
+        draw_aperture_slice(axes, coord, amp[native_index], phase[native_index], fixed_axis[native_index],
+                            axis_name, diameter, DB_MIN, APERTURE_SLICE_RANGE_M)
+
+    return SliceSection(f"Aperture slices along {axis_name} (tilt corrected)", fixed_name, "m",
+                        fixed_axis[indices], plot)
+
+
+if GENERATE_SLICES or GENERATE_APERTURE_SLICES or args.slice_aperture_amp:
+    slice_sections = []
+    if GENERATE_SLICES:
+        reference = np.nanmax(np.abs(E_corr))
+        if not np.isfinite(reference) or reference <= 0:
+            reference = 1.0
+        slice_amp_db = np.clip(amplitude_to_db(np.abs(beam_grid_raw), reference), DB_MIN, 0)
+        slice_phase_deg = np.angle(beam_grid_raw, deg=True)
+        slice_sections.extend([
+            beam_report_section("Az", tx_arcmin, ty_arcmin, slice_amp_db, slice_phase_deg, valid_cells),
+            beam_report_section("El", ty_arcmin, tx_arcmin, slice_amp_db.T, slice_phase_deg.T, valid_cells.T),
+        ])
+    if GENERATE_APERTURE_SLICES or args.slice_aperture_amp:
+        slice_sections.extend([
+            aperture_report_section("X", x, y, aperture_amp, phase_deg_2d, D),
+            aperture_report_section("Y", y, x, aperture_amp.T, phase_deg_2d.T, D),
+        ])
+    report_subtitle = f"{os.path.basename(BEAM_FILE)}  |  {D:g} m  |  {args.frequency_mhz:g} MHz"
+    slice_report_path = save_slice_report(os.path.join(OUT_DIR, "pdf", "slice_report.pdf"),
+                                          slice_sections, report_subtitle)
+    if slice_report_path is not None:
+        print(f"[INFO] 全断面PDF: {slice_report_path}")
 
 # =========================
 # 鏡面誤差計算とマスキング (Tilt除去後、半径2–12 mのRMS評価)
