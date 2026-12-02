@@ -48,6 +48,8 @@ OUTPUT_SUFFIX=""
 MEAS_ELEVATION=""
 CPU=""
 BAND_SPLIT=""
+BAND_ALL="false"
+FREQUENCY_MHZ=""
 SCAN_HALF="false"
 OFFSET_SCAN_TIME="0.5"
 OFFSET_STEP_TIME=""
@@ -66,6 +68,7 @@ ROW_GAP=""
 MIN_SNR=""
 MAX_LAG_MS=""
 LAG_STEP_MS="1"
+LAG_SWEEP_MS=()
 GRID_SIZE=""
 MODEL_EL_DEG=""
 AIRY_RADIUS_ARCMIN=""
@@ -82,6 +85,7 @@ SLICE_BEAM="true"
 SLICE_APERTURE="true"
 SLICE_RANGE=""
 HOLOGRAPHY_PLOT_OPTS=()
+HOLOGRAPHY_ANALYSIS_OPTS=()
 DB_MIN=""
 ZOOM_SIZE=""
 CENTER_BLOCK_SIZE=""
@@ -134,6 +138,7 @@ scanning_effect.py 関連:
   --lag-step-ms MS              正逆別lagの最終探索刻み[ms]（既定: 1）
                                まず20ms以上の粗い格子を探索し、選択候補付近を
                                この刻みで再探索する
+  --lag-sweep-ms MS [MS ...]     推定lagの前後指定量でfrinZから再解析（例: 3 5 10 20 50）
   --grid-size N                 比較用グリッドの分割数
   --model-el-deg DEG             Airy主ビーム比較時のAz射影の仰角（既定: 57.3）
   --airy-radius-arcmin ARCMIN    双方向探索で使うAiry主ビーム比較半径（既定: 12）
@@ -145,6 +150,18 @@ scanning_effect.py 関連:
                                で逆だった場合に使用）
 
 Holography.py 関連:
+  --systematics                 往復別・ON LOO・行周期性・RMS感度の診断を実行
+  --compare-directions          往復別開口面再構成
+  --on-loo                      ON補正のleave-one-out・方式比較
+  --on-method {linear,cubic,pchip}  ON補間方式
+  --on-stride N                 停止ONをN個おきに使用する
+  --on-phase-linear-fit         ON位相を全点の直線で近似する
+  --center-on-peak              実測セルのピークを原点へ移す
+  --scan-width ARCMIN           ビームマップの半幅を指定する
+  --row-diagnostics             走査行残差と周期性解析
+  --rms-sensitivity             鏡面RMSの評価条件感度解析
+  --frequency-mhz MHZ           中心周波数（帯域分割時は帯域名から自動計算）
+  --band-all                    --band-split の全サブバンドを個別解析する
   --polar                      開口面の極座標表示を追加する
   --slice-beam                  ビーム断面を出力する（--beam-slice も可）
   --slice-aperture              開口面断面を出力する
@@ -194,6 +211,8 @@ while [[ $# -gt 0 ]]; do
             MEAS_ELEVATION="$2"; shift 2 ;;
         --cpu) CPU="$2"; shift 2 ;;
         --band-split) BAND_SPLIT="$2"; shift 2 ;;
+        --band-all) BAND_ALL="true"; shift ;;
+        --frequency-mhz) FREQUENCY_MHZ="$2"; shift 2 ;;
         --on-length)
             [[ $# -ge 2 && "$2" != --* ]] || { echo "[ERROR] --on-length には秒数が必要です。" >&2; exit 1; }
             ON_LENGTH="$2"; shift 2 ;;
@@ -220,6 +239,16 @@ while [[ $# -gt 0 ]]; do
         --min-snr) MIN_SNR="$2"; shift 2 ;;
         --max-lag-ms) MAX_LAG_MS="$2"; shift 2 ;;
         --lag-step-ms) LAG_STEP_MS="$2"; shift 2 ;;
+        --lag-sweep-ms)
+            shift
+            count=0
+            while [[ $# -gt 0 && "$1" =~ ^[1-9][0-9]*$ ]]; do
+                LAG_SWEEP_MS+=("$1"); shift; count=$((count+1))
+            done
+            if ((count==0)); then
+                echo "[ERROR] --lag-sweep-ms には正の整数msを指定してください。" >&2
+                exit 1
+            fi ;;
         --grid-size) GRID_SIZE="$2"; shift 2 ;;
         --model-el-deg) MODEL_EL_DEG="$2"; shift 2 ;;
         --airy-radius-arcmin) AIRY_RADIUS_ARCMIN="$2"; shift 2 ;;
@@ -251,6 +280,16 @@ while [[ $# -gt 0 ]]; do
         --slice-range)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "[ERROR] --slice-range には値が必要です。" >&2; exit 1; }
             SLICE_RANGE="$2"; shift 2 ;;
+        --systematics|--compare-directions|--on-loo|--row-diagnostics|--rms-sensitivity)
+            HOLOGRAPHY_PLOT_OPTS+=("$1"); shift ;;
+        --on-phase-linear-fit|--center-on-peak)
+            HOLOGRAPHY_ANALYSIS_OPTS+=("$1"); shift ;;
+        --on-method|--on-stride|--scan-width)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "[ERROR] $1 には値が必要です。" >&2; exit 1; }
+            HOLOGRAPHY_ANALYSIS_OPTS+=("$1" "$2"); shift 2 ;;
+        --support-mask)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "[ERROR] $1 には値が必要です。" >&2; exit 1; }
+            HOLOGRAPHY_PLOT_OPTS+=("$1" "$2"); shift 2 ;;
         --slice-aperture-amp|--beam)
             HOLOGRAPHY_PLOT_OPTS+=("$1"); shift ;;
         --db-min) DB_MIN="$2"; shift 2 ;;
@@ -273,15 +312,42 @@ if [[ "$SCAN_AXIS" != "az" && "$SCAN_AXIS" != "el" ]]; then
     exit 1
 fi
 
+if [[ "$BAND_ALL" == "true" && -z "$BAND_SPLIT" ]]; then
+    echo "[ERROR] --band-all には --band-split が必要です。" >&2
+    exit 1
+fi
 if [[ -n "$BAND_SPLIT" ]]; then
+    if [[ ! "$BAND_SPLIT" =~ ^[1-9][0-9]*$ ]] || ((512 % BAND_SPLIT != 0)); then
+        echo "[ERROR] --band-split は512の約数を指定してください。" >&2
+        exit 1
+    fi
+    if [[ -n "$FREQUENCY_MHZ" ]]; then
+        echo "[ERROR] 帯域分割時の周波数は帯域名から決まります。" >&2
+        exit 1
+    fi
     if [[ -z "$SCAN_BAND" ]]; then
         echo "[ERROR] --band-split 使用時は --scan-band で走査lag推定に使う帯域を指定してください（例: 8192_8256）。" >&2
         exit 1
+    fi
+    if [[ "$BAND_ALL" == "true" && -z "$HOLOGRAPHY_BAND" ]]; then
+        HOLOGRAPHY_BAND="$SCAN_BAND"
     fi
     if [[ -z "$HOLOGRAPHY_BAND" ]]; then
         echo "[ERROR] --band-split 使用時は --holography-band でHolographyに渡す帯域を指定してください（例: 8192_8256）。" >&2
         exit 1
     fi
+    BAND_WIDTH=$((512 / BAND_SPLIT))
+    for selected_band in "$SCAN_BAND" "$HOLOGRAPHY_BAND"; do
+        if [[ ! "$selected_band" =~ ^([0-9]{4})_([0-9]{4})$ ]]; then
+            echo "[ERROR] 帯域名が不正です: $selected_band" >&2
+            exit 1
+        fi
+        low=${BASH_REMATCH[1]}; high=${BASH_REMATCH[2]}
+        if ((low < 8192 || high > 8704 || high-low != BAND_WIDTH || (low-8192) % BAND_WIDTH != 0)); then
+            echo "[ERROR] 指定された帯域は分割設定と一致しません: $selected_band" >&2
+            exit 1
+        fi
+    done
 fi
 
 # ── パス構築 ──
@@ -301,7 +367,7 @@ if [[ ! "$OBS_NAME" =~ ^I[0-9]{2}([0-9]{3})Y([A-Za-z]*)$ ]]; then
     exit 1
 fi
 BEAM_ID="${BASH_REMATCH[1]}${BASH_REMATCH[2]^^}"
-TARGET_NAME=$(awk '$1 == "*" && toupper($2) == "EXPER" {print $3; exit}' "$PRD_FILE")
+TARGET_NAME=$(awk '$1 == "*" && toupper($2) == "EXPER" {sub(/\r$/, "", $3); print $3; exit}' "$PRD_FILE")
 if [[ -z "$TARGET_NAME" ]]; then
     TARGET_NAME=$(awk '$1 == "$SKED" {in_sked=1; next} in_sked && $1 !~ /^\*/ && NF {print $1; exit}' "$SKD_FILE")
 fi
@@ -389,6 +455,9 @@ scanning_opts+=(--lag-step-ms "$LAG_STEP_MS")
 # スライス出力は既定で両方ON。明示指定があれば選択された断面のみ出力する。
 holography_opts=()
 holography_opts+=(--antenna "$ANTENNA")
+if [[ -n ${HOLOGRAPHY_ANALYSIS_OPTS[0]+set} ]]; then
+    holography_opts+=("${HOLOGRAPHY_ANALYSIS_OPTS[@]}")
+fi
 # Bash 4.3以前のset -uでは、初期化済みでも空配列の[@]展開が失敗する。
 # 要素が存在する場合だけ展開し、未指定時は引数を追加しない。
 if [[ -n ${HOLOGRAPHY_MC_OPTS[0]+set} ]]; then
@@ -528,9 +597,147 @@ fi
 
 # ── Holography.py : ホログラフィ解析 ──
 step "$STEP8_LABEL" "Holography.py（ホログラフィ解析）"
-run python3 "$PY_HOLOGRAPHY" --input "$BEAM_FINAL_FILE" --output "$OUTPUT_DIR" "${holography_opts[@]}"
+if [[ -n "$BAND_SPLIT" ]]; then
+    band_low=${HOLOGRAPHY_BAND%_*}
+    band_high=${HOLOGRAPHY_BAND#*_}
+    center_mhz=$(awk -v a="$band_low" -v b="$band_high" 'BEGIN{print (a+b)/2}')
+    run python3 "$PY_HOLOGRAPHY" --input "$BEAM_FINAL_FILE" --output "$OUTPUT_DIR" "${holography_opts[@]}" --frequency-mhz "$center_mhz"
+else
+    if [[ -n "$FREQUENCY_MHZ" ]]; then
+        holography_opts+=(--frequency-mhz "$FREQUENCY_MHZ")
+    fi
+    run python3 "$PY_HOLOGRAPHY" --input "$BEAM_FINAL_FILE" --output "$OUTPUT_DIR" "${holography_opts[@]}"
+fi
+
+if [[ "$BAND_ALL" == "true" ]]; then
+    band_root="$OUTPUT_DIR/subbands"
+    run mkdir -p "$band_root"
+    summary_files=()
+    for ((low=8192; low<8704; low+=BAND_WIDTH)); do
+        high=$((low+BAND_WIDTH))
+        band_name="${low}_${high}"
+        center_mhz=$(awk -v a="$low" -v b="$high" 'BEGIN{print (a+b)/2}')
+        if [[ "$band_name" == "$HOLOGRAPHY_BAND" ]]; then
+            summary_files+=("$OUTPUT_DIR/analysis_summary.csv")
+        else
+            band_output="$band_root/$band_name"
+            run python3 "$PY_HOLOGRAPHY" --input "$OBS_CODE/beam_${band_name}.txt" --output "$band_output" "${holography_opts[@]}" --frequency-mhz "$center_mhz"
+            summary_files+=("$band_output/analysis_summary.csv")
+        fi
+    done
+    run python3 -c 'import pandas as pd,sys; pd.concat([pd.read_csv(p) for p in sys.argv[2:]], ignore_index=True).sort_values("frequency_mhz").to_csv(sys.argv[1], index=False)' "$band_root/subband_rms.csv" "${summary_files[@]}"
+fi
 
 echo
+# Each sensitivity case has isolated frinZ output and reuses the existing correlation data.
+if [[ -n ${LAG_SWEEP_MS[0]+set} ]]; then
+    step "lag sweep" "走査lagの感度解析"
+    obs_abs=$(cd "$OBS_CODE" && pwd)
+    run mkdir -p "$OUTPUT_DIR/lag_sweep"
+    if [[ "$DRY_RUN" == "true" ]]; then
+        sweep_root="$OUTPUT_DIR/lag_sweep/dry-run"
+    else
+        sweep_root=$(mktemp -d "$OUTPUT_DIR/lag_sweep/run_XXXXXX")
+        printf 'direction,delta_ms,lag_increasing_ms,lag_decreasing_ms,status,summary_path\n' > "$sweep_root/cases.csv"
+        printf 'baseline,0,%s,%s,completed,%s\n' "$BEST_INCREASING_MS" "$BEST_DECREASING_MS" "$OUTPUT_DIR/analysis_summary.csv" >> "$sweep_root/cases.csv"
+    fi
+    sweep_frequency="${FREQUENCY_MHZ:-8448}"
+    if [[ -n "$BAND_SPLIT" ]]; then
+        sweep_frequency=$(awk -v a="${HOLOGRAPHY_BAND%_*}" -v b="${HOLOGRAPHY_BAND#*_}" 'BEGIN{print (a+b)/2}')
+    fi
+    sweep_directions=(increasing decreasing)
+    if awk -v a="$BEST_INCREASING_MS" -v b="$BEST_DECREASING_MS" 'BEGIN{exit !(a!=0 && b==0)}'; then
+        sweep_directions=(increasing)
+    elif awk -v a="$BEST_INCREASING_MS" -v b="$BEST_DECREASING_MS" 'BEGIN{exit !(a==0 && b!=0)}'; then
+        sweep_directions=(decreasing)
+    fi
+    run_sweep_case() {
+        local work="$1" lag_inc="$2" lag_dec="$3" input_file xml
+        run mkdir -p "$work" || return 1
+        run ln -s "$obs_abs/step_cor" "$work/step_cor" || return 1
+        run ln -s "$obs_abs/$(basename "$SKD_FILE")" "$work/$(basename "$SKD_FILE")" || return 1
+        for xml in "$obs_abs"/*_KL_X_step*.xml; do
+            if [[ -f "$xml" ]]; then
+                run ln -s "$xml" "$work/$(basename "$xml")" || return 1
+            fi
+        done
+        run python3 "$PY_CORR_FRINGE" "$work" --only-frinZ --scan-lag-increasing-ms "$lag_inc" --scan-lag-decreasing-ms "$lag_dec" "${corr_fringe_common_opts[@]}" || return 1
+        if [[ -n "$BAND_SPLIT" ]]; then
+            run python3 "$PY_GROUP_UP" --input "$work" --prd "$PRD_FILE" "${group_up_common_opts[@]}" || return 1
+            input_file="$work/beam_${HOLOGRAPHY_BAND}.txt"
+        else
+            input_file="$work/beam.txt"
+            run python3 "$PY_GROUP_UP" --input "$work" --prd "$PRD_FILE" --output "$input_file" "${group_up_common_opts[@]}" || return 1
+        fi
+        # Only the nominal RMS is needed for each perturbation; avoid nested MC or slice suites.
+        run python3 "$PY_HOLOGRAPHY" --input "$input_file" --output "$work/analysis" \
+            --antenna "$ANTENNA" --scan-axis "$SCAN_AXIS" --on-length "$ON_LENGTH" --frequency-mhz "$sweep_frequency" \
+            ${sweep_holography_opts[@]+"${sweep_holography_opts[@]}"} || return 1
+    }
+    sweep_holography_opts=()
+    [[ "$EXCLUDE_CENTER_CROSSINGS" == "true" ]] && sweep_holography_opts+=(--exclude-center-crossings)
+    [[ -n ${HOLOGRAPHY_ON_OPTS[0]+set} ]] && sweep_holography_opts+=("${HOLOGRAPHY_ON_OPTS[@]}")
+    [[ -n "$CENTER_BLOCK_SIZE" ]] && sweep_holography_opts+=(--center-block-size "$CENTER_BLOCK_SIZE")
+    [[ -n ${HOLOGRAPHY_ANALYSIS_OPTS[0]+set} ]] && sweep_holography_opts+=("${HOLOGRAPHY_ANALYSIS_OPTS[@]}")
+    for direction in "${sweep_directions[@]}"; do
+        for amplitude in "${LAG_SWEEP_MS[@]}"; do
+            for delta in "-$amplitude" "$amplitude"; do
+                lag_inc="$BEST_INCREASING_MS"; lag_dec="$BEST_DECREASING_MS"
+                if [[ "$direction" == "increasing" ]]; then
+                    lag_inc=$(awk -v a="$lag_inc" -v b="$delta" 'BEGIN{printf "%.12g", a+b}')
+                else
+                    lag_dec=$(awk -v a="$lag_dec" -v b="$delta" 'BEGIN{printf "%.12g", a+b}')
+                fi
+                work="$sweep_root/${direction}_${delta}ms"
+                if run_sweep_case "$work" "$lag_inc" "$lag_dec"; then
+                    case_status=completed
+                else
+                    case_status=failed
+                    echo "[WARN] lag sweep case failed: $direction $delta ms" >&2
+                fi
+                if [[ "$DRY_RUN" != "true" ]]; then
+                    printf '%s,%s,%s,%s,%s,%s\n' "$direction" "$delta" "$lag_inc" "$lag_dec" "$case_status" "$work/analysis/analysis_summary.csv" >> "$sweep_root/cases.csv"
+                fi
+            done
+        done
+    done
+    if [[ "$DRY_RUN" != "true" ]]; then
+        python3 - "$sweep_root" <<'PYEOF'
+import sys
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+root = Path(sys.argv[1])
+table = pd.read_csv(root / 'cases.csv')
+for index, row in table.iterrows():
+    if row.status == 'completed':
+        result = pd.read_csv(row.summary_path).iloc[0]
+        table.loc[index, 'full_rms_mm'] = result.full_rms_mm
+        table.loc[index, 'annulus_rms_mm'] = result.annulus_rms_mm
+baseline = table.loc[table.direction == 'baseline'].iloc[0]
+table['delta_rms_mm'] = table.full_rms_mm - baseline.full_rms_mm
+table['delta_rms_percent'] = 100 * table.delta_rms_mm / baseline.full_rms_mm if baseline.full_rms_mm > 0 else np.nan
+table.to_csv(root / 'lag_sweep_summary.csv', index=False)
+fig, ax = plt.subplots(figsize=(8, 5))
+for direction in ('increasing', 'decreasing'):
+    series = table[(table.direction == direction) & (table.status == 'completed')]
+    if len(series):
+        series = pd.concat([series, table[table.direction == 'baseline']]).sort_values('delta_ms')
+        ax.plot(series.delta_ms, series.full_rms_mm, 'o-', label=direction)
+ax.axhline(baseline.full_rms_mm, color='k', ls='--')
+ax.set(xlabel='Perturbation of fitted lag [ms]', ylabel='Full aperture RMS [mm]')
+if any(line.get_label() in ('increasing', 'decreasing') for line in ax.lines): ax.legend()
+fig.tight_layout()
+fig.savefig(root / 'lag_sweep.png', dpi=150)
+plt.close(fig)
+PYEOF
+        echo "[INFO] lag sensitivity: $sweep_root"
+    fi
+fi
+
 echo "--- 全ステップが完了しました ---"
 echo "最終beam    : $BEAM_FINAL_FILE"
 echo "出力ディレクトリ: $OUTPUT_DIR"

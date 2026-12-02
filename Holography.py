@@ -282,11 +282,28 @@ parser.add_argument("--mc-snr-definition", choices=("mean-amplitude", "quadratur
                     default="mean-amplitude",
                     help="SNR分母の定義。既定mean-amplitudeはfrinZの平均雑音振幅: sigma=sqrt(2/pi)*Amp/SNR。quadratureは従来のsigma=Amp/SNR。")
 
+parser.add_argument("--systematics", action="store_true", help="往復別、ON LOO、行周期性、RMS感度の全診断を実行する。")
+parser.add_argument("--compare-directions", action="store_true", help="増加・減少方向をそれぞれ独立に開口面再構成する。")
+parser.add_argument("--on-loo", action="store_true", help="停止ONのleave-one-outと補間方式・間隔の比較を行う。")
+parser.add_argument("--on-method", choices=("linear", "cubic", "pchip"), default="linear", help="ON振幅・位相の補間法。")
+parser.add_argument("--on-stride", type=int, default=1, help="停止ONをN個おきに使用する（N>1で停止ONに限定）。")
+parser.add_argument("--row-diagnostics", action="store_true", help="隣接走査行からの複素残差と行方向周期性を評価する。")
+parser.add_argument("--rms-sensitivity", action="store_true", help="傾斜フィット、評価範囲、振幅マスク、重み、走査幅の感度を評価する。")
+parser.add_argument("--support-mask", help="遮蔽領域をTrueとする開口面格子同形のboolean .npyファイル（RMS感度解析用）。")
+parser.add_argument("--frequency-mhz", type=float, default=8448.0, help="観測中心周波数[MHz]（既定: 8448）。")
+
 if len(sys.argv) == 1:
     parser.print_help()
     sys.exit(1)
 
 args = parser.parse_args()
+if args.on_stride < 1:
+    parser.error("--on-stride は1以上にしてください。")
+if args.on_phase_linear_fit and args.on_method != "linear":
+    parser.error("--on-phase-linear-fit と非線形 --on-method は同時指定できません。")
+if not np.isfinite(args.frequency_mhz) or args.frequency_mhz <= 0:
+    parser.error("--frequency-mhz は有限の正の値にしてください。")
+
 if args.mc_trials != 0 and args.mc_trials < 2:
     parser.error("--mc-trials は0（無効）または2以上にしてください。")
 if args.mc_seed is not None and args.mc_seed < 0:
@@ -403,7 +420,8 @@ if OFFSET_LIMIT_ARCMIN is not None:
     print(f"Scan width: Az/El ±{OFFSET_LIMIT_ARCMIN:g} arcmin (--scan-width)")
 
 c = 3e8
-f = 8.448e9
+f = args.frequency_mhz * 1e6
+print(f"Frequency: {args.frequency_mhz:g} MHz")
 wavelength = c / f
 D = float(args.antenna)
 FIT_RADIUS_MIN = 2.0
@@ -864,7 +882,7 @@ if integrated_beam:
         raise ValueError("積分時のアンテナ径と --antenna が一致しません。")
     if args.mc_trials:
         raise ValueError("積分済みbeamは --mc-trials に未対応です。元の観測ごとのON較正誤差を保持していません。")
-    if args.on_phase_linear_fit or args.on_amp_min is not None or args.exclude_on_time or not args.include_center_crossings:
+    if args.on_method != "linear" or args.on_stride != 1 or args.on_phase_linear_fit or args.on_amp_min is not None or args.exclude_on_time or not args.include_center_crossings:
         raise ValueError("積分済みbeamにはON選別・補正オプションを指定できません。積分時に指定してください。")
 beam["Epoch"] = pd.to_datetime(beam["Epoch"], format="%Y/%j %H:%M:%S.%f", errors="coerce").fillna(
     pd.to_datetime(beam["Epoch"], format="%Y/%j %H:%M:%S", errors="coerce")
@@ -1011,6 +1029,9 @@ if integrated_beam:
     stationary_on_mask[:] = False
     on_selection_mask[:] = False
 on_idx = np.flatnonzero(on_selection_mask)
+if args.on_stride > 1:
+    on_idx = on_idx[stationary_on_mask[on_idx]][::args.on_stride]
+    print(f"[INFO] ON stride={args.on_stride}: {len(on_idx)} stationary ON points")
 if not integrated_beam:
     print(f"[INFO] 較正用ON: 中心座標かつLength={args.on_length:g} s: "
           f"{np.count_nonzero(stationary_on_mask)}点、{on_amplitude_label} の停止ON候補 "
@@ -1028,10 +1049,10 @@ if integrated_beam:
     reference_label = "Already ON calibrated"
     print("[INFO] 各入力ファイルでON振幅・位相補正済みのため、再補正を省略します。")
 else:
-    E_corr, phase_reference, phase_slope = calibrate_phase(E, times_sec, on_idx, ON_PHASE_LINEAR_FIT)
-    E_corr, amplitude_reference = calibrate_amplitude(E_corr, times_sec, on_idx)
+    E_corr, phase_reference, phase_slope = calibrate_phase(E, times_sec, on_idx, ON_PHASE_LINEAR_FIT, method=args.on_method)
+    E_corr, amplitude_reference = calibrate_amplitude(E_corr, times_sec, on_idx, method=args.on_method)
     print(f"[INFO] ON amplitude normalization: {amplitude_reference.min():.6g} to {amplitude_reference.max():.6g}")
-    reference_label = "ON linear interpolation (correction)"
+    reference_label = f"ON {args.on_method} interpolation (correction)"
     if phase_reference is not None and ON_PHASE_LINEAR_FIT:
         reference_label = "All ON points: linear fit (correction)"
         print(f"[INFO] {on_amplitude_label} のON点 {len(on_idx)} 点から位相を直線近似: "
@@ -1372,7 +1393,7 @@ def evaluate_main_beam(amp_map, occupied, az_axis, el_axis, snr_map,
         return baseline + amplitude * np.exp(-0.5 * (
             ((x - x0) / sigma_x) ** 2 + ((y - y0) / sigma_y) ** 2))
 
-    # 8.448 GHz、選択したアンテナ径のビーム幅を初期値に使用。フィット後の幅は自由パラメータ。
+    # 指定周波数、選択したアンテナ径のビーム幅を初期値に使用。フィット後の幅は自由パラメータ。
     initial_sigma = (1.2 * wavelength / D / arcmin_to_rad) / 2.355
     min_sigma = max(min(np.diff(az_axis).min(), np.diff(el_axis).min()) / 4, 0.05)
     popt, _ = curve_fit(
@@ -1395,6 +1416,7 @@ def evaluate_main_beam(amp_map, occupied, az_axis, el_axis, snr_map,
     }
 
 
+fit_result = None
 try:
     fit_result = evaluate_main_beam(
         beam_grid_amp, valid_cells, tx_arcmin, ty_arcmin, snr_grid,
@@ -2044,6 +2066,83 @@ print(f"[INFO] 中心のみマスクした鏡面誤差図（円なし）: {full_
 print(f"[INFO] 中心のみマスクした鏡面誤差図（円あり）: {full_aperture_out_path}")
 
 # =========================
+# 誤差要因診断（既存の開口面と同じフィット・マスク規約）
+# =========================
+from pathlib import Path
+from holography_diagnostics import (direction_comparison, on_diagnostics,
+                                    row_diagnostics, rms_sensitivity, tilt_diagnostics)
+diag_dir = Path(OUT_DIR) / "systematics"
+diag_dir.mkdir(exist_ok=True)
+nominal = dict(aperture=aperture, phase=phase_tilt_only, phase_before=phase_unwrapped,
+               surface=surface_tilt_mm, coeff=C_tilt, x=x, y=y, X=X, Y=Y, radius=R,
+               dx=dx, dy=dy, period_x=wavelength/dtheta_x, period_y=wavelength/dtheta_y,
+               mask=surface_full_aperture_mask, annulus=surface_rms_mask)
+axes_angles = (tx_arcmin, ty_arcmin)
+pd.DataFrame([dict(frequency_mhz=args.frequency_mhz, full_rms_mm=rms_full_aperture_tilt,
+                   annulus_rms_mm=rms_annulus_tilt, aperture_dx_m=dx, aperture_dy_m=dy,
+                   full_pixels=int(surface_full_aperture_mask.sum()), annulus_pixels=int(surface_rms_mask.sum()))]).to_csv(
+                       os.path.join(OUT_DIR, "analysis_summary.csv"), index=False)
+tilt_diagnostics(diag_dir, nominal, axes_angles, wavelength, az_offset, el_offset, fit_result)
+status = []
+
+def run_diagnostic(name, function):
+    try:
+        function()
+    except ValueError as exc:
+        status.append(dict(diagnostic=name, status="unavailable", reason=str(exc)))
+        print(f"[WARN] {name}: {exc}")
+    else:
+        status.append(dict(diagnostic=name, status="completed", reason=""))
+        print(f"[INFO] {name}: {diag_dir}")
+
+if args.systematics or args.compare_directions:
+    def compare_direction():
+        if integrated_beam:
+            raise ValueError("方向別解析には個々の観測の時系列beamが必要です。")
+        mc_direction = None
+        if args.mc_trials:
+            used = np.union1d(measurement_indices, on_idx)
+            sigmas = np.zeros(len(df))
+            sigmas[used], _ = noise_sigmas(df["Amp"].to_numpy()[used], df["SNR"].to_numpy()[used],
+                                          df["Length"].to_numpy()[used], args.mc_snr_definition)
+            mc_direction = (df["E"].to_numpy(), df["Epoch"].to_numpy(dtype="datetime64[ns]").astype(np.int64)/1e9,
+                            on_idx, ON_PHASE_LINEAR_FIT, args.on_method, sigmas, args.mc_trials, args.mc_seed)
+        # E_corr now contains the selected map points. Reconstruct a full-index array for the shared routines.
+        field_corrected = np.zeros(len(df), dtype=complex)
+        field_corrected[measurement_indices] = E_corr
+        direction_comparison(diag_dir, df, measurement_indices, Az, El, field_corrected, stationary_on_mask,
+                             args.scan_axis, axes_angles, wavelength, D, CENTER_BLOCK_SIZE_M, nominal, mc_direction)
+    run_diagnostic("directions", compare_direction)
+if args.systematics or args.on_loo:
+    def compare_on():
+        if integrated_beam:
+            raise ValueError("ON診断には観測時系列beamが必要です。")
+        all_times = df["Epoch"].to_numpy(dtype="datetime64[ns]").astype(np.int64)/1e9
+        on_diagnostics(diag_dir, df, df["E"].to_numpy(), all_times, np.flatnonzero(on_selection_mask),
+                       stationary_on_mask, measurement_indices, mc_layout, axes_angles, wavelength, D,
+                       CENTER_BLOCK_SIZE_M, nominal, len(on_idx))
+    run_diagnostic("on_loo", compare_on)
+if args.systematics or args.row_diagnostics:
+    run_diagnostic("rows", lambda: row_diagnostics(diag_dir, beam_grid_raw, valid_cells, axes_angles, args.scan_axis, wavelength,
+                                                         df, measurement_indices, Az, El, stationary_on_mask))
+if args.systematics or args.rms_sensitivity or args.support_mask:
+    run_diagnostic("rms_sensitivity", lambda: rms_sensitivity(diag_dir, nominal, axes_angles, wavelength, D, CENTER_BLOCK_SIZE_M,
+                                                               (Az, El, E_corr), args.support_mask))
+if status:
+    pd.DataFrame(status).to_csv(diag_dir / "diagnostics_status.csv", index=False)
+    tables = []
+    for item, filename in (("directions", "direction_rms.csv"), ("on_loo", "on_calibration_comparison.csv"),
+                           ("rms_sensitivity", "rms_sensitivity.csv")):
+        if any(result["diagnostic"] == item and result["status"] == "completed" for result in status):
+            table = pd.read_csv(diag_dir / filename)
+            if "case" not in table:
+                table["case"] = table["parameter"].astype(str) + ": " + table["value"].astype(str)
+            table.insert(0, "diagnostic", item)
+            tables.append(table.reindex(columns=["diagnostic", "case", "full_rms_mm", "delta_mm", "delta_percent"]))
+    if tables:
+        pd.concat(tables, ignore_index=True).to_csv(diag_dir / "systematics_summary.csv", index=False)
+
+# =========================
 # SNR由来の熱雑音による測定値の不確かさ
 # =========================
 if args.mc_trials:
@@ -2080,7 +2179,7 @@ if args.mc_trials:
     mc = run_monte_carlo(
         mc_input_field, mc_sigma, mc_input_times, on_idx, measurement_indices, mc_layout,
         X, Y, fit_mask, (surface_full_aperture_mask, surface_rms_mask), wavelength,
-        args.mc_trials, mc_seed, ON_PHASE_LINEAR_FIT, mc_progress, normalize_amplitude=True)
+        args.mc_trials, mc_seed, ON_PHASE_LINEAR_FIT, mc_progress, normalize_amplitude=True, method=args.on_method)
     # Guard against accidental divergence between the nominal and MC pipelines.
     if not np.allclose(mc["nominal_aperture"], aperture, rtol=1e-12, atol=1e-14):
         raise RuntimeError("通常解析とMCの基準開口面が一致しません。")
@@ -2098,9 +2197,9 @@ if args.mc_trials:
     summary = dict(trials=args.mc_trials, seed=mc_seed, numpy_version=np.__version__, antenna_m=D,
                    wavelength_m=wavelength, input_file=os.path.abspath(BEAM_FILE),
                    scope="Thermal-noise propagation conditional on fixed geometry and ON selection; observed data used as signal estimate.",
-                   on_phase_method="linear_fit" if ON_PHASE_LINEAR_FIT else "interpolation",
-                   on_amplitude_method="linear_interpolation_endpoint_hold",
-                   on_count=len(on_idx), on_amp_min=args.on_amp_min,
+                   on_phase_method="linear_fit" if ON_PHASE_LINEAR_FIT else ("interpolation" if args.on_method == "linear" else args.on_method),
+                   on_amplitude_method=args.on_method + "_interpolation_endpoint_hold",
+                   on_count=len(on_idx), on_stride=args.on_stride, on_amp_min=args.on_amp_min,
                    exclude_on_time=[str(t) for t in args.exclude_on_time],
                    include_center_crossings=args.include_center_crossings,
                    center_on_peak=args.center_on_peak,

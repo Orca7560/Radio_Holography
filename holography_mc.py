@@ -1,9 +1,23 @@
 """Shared numerical steps and thermal-noise Monte Carlo for Holography.py."""
 import numpy as np
-from scipy.interpolate import griddata
+from scipy.interpolate import griddata, CubicSpline, PchipInterpolator
 
 
-def calibrate_phase(field, times, on_indices, linear_fit=False):
+def interpolate_on_reference(times, on_times, values, method):
+    if method == 'linear':
+        return np.interp(times, on_times, values)
+    if method not in ('cubic', 'pchip'):
+        raise ValueError(f'Unknown ON interpolation method: {method}')
+    if np.any(np.diff(on_times) <= 0) or len(on_times) < (4 if method == 'cubic' else 2):
+        raise ValueError(f'{method} requires sufficient distinct, increasing ON epochs')
+    origin = on_times[0]
+    nodes = on_times - origin
+    points = np.clip(times - origin, nodes[0], nodes[-1])
+    interpolator = CubicSpline if method == 'cubic' else PchipInterpolator
+    return interpolator(nodes, values)(points)
+
+
+def calibrate_phase(field, times, on_indices, linear_fit=False, method="linear"):
     """Re-estimate the ON reference; return corrected field, reference, slope."""
     corrected = np.asarray(field, dtype=complex).copy()
     if len(on_indices) < 2:
@@ -19,12 +33,12 @@ def calibrate_phase(field, times, on_indices, linear_fit=False):
         slope, intercept = np.polyfit(relative, phases, 1)
         reference = slope * (times - times[on_indices[0]]) + intercept
     else:
-        reference = np.interp(times, times[on_indices], phases)
+        reference = interpolate_on_reference(times, times[on_indices], phases, method)
     corrected *= np.exp(-1j * reference)
     return corrected, reference, slope
 
 
-def calibrate_amplitude(field, times, on_indices):
+def calibrate_amplitude(field, times, on_indices, method="linear"):
     """Normalize by the linearly interpolated ON amplitude (endpoint hold)."""
     corrected = np.asarray(field, dtype=complex).copy()
     if len(on_indices) < 2:
@@ -35,7 +49,9 @@ def calibrate_amplitude(field, times, on_indices):
         raise ValueError('ON amplitude normalization requires increasing distinct ON epochs.')
     if not np.all(np.isfinite(amplitudes) & (amplitudes > 0)):
         raise ValueError('ON amplitudes must be finite and positive.')
-    reference = np.interp(times, on_times, amplitudes)
+    reference = interpolate_on_reference(times, on_times, amplitudes, method)
+    if not np.all(np.isfinite(reference) & (reference > 0)):
+        raise ValueError("Interpolated ON amplitudes must be finite and positive.")
     return corrected / reference, reference
 
 
@@ -105,7 +121,7 @@ def noise_sigmas(amplitude, snr, length, snr_definition="quadrature"):
 
 def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout,
                     x, y, fit_mask, rms_masks, wavelength, trials, seed=None,
-                    linear_fit=False, progress=None, normalize_amplitude=False):
+                    linear_fit=False, progress=None, normalize_amplitude=False, method="linear"):
     """Propagate independent complex noise on original points including ONs.
 
     Geometry, peak shift, gridding assignment, ON membership and RMS masks are
@@ -118,9 +134,9 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
     surfaces = np.empty_like(amplitudes)
     metrics = np.empty((trials, len(rms_masks)))
     factor = wavelength * 1000 / (4 * np.pi)
-    nominal, _, _ = calibrate_phase(field, times, on_indices, linear_fit)
+    nominal, _, _ = calibrate_phase(field, times, on_indices, linear_fit, method=method)
     if normalize_amplitude:
-        nominal, _ = calibrate_amplitude(nominal, times, on_indices)
+        nominal, _ = calibrate_amplitude(nominal, times, on_indices, method=method)
     nominal_grid, _ = average_grid(nominal[measurement_indices], layout)
     nominal_aperture = aperture_from_beam(nominal_grid)
     nominal_phase = np.angle(nominal_aperture)
@@ -128,9 +144,9 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
     branch_count = np.zeros(shape, dtype=int)
     for trial in range(trials):
         noisy = field + sigma * (rng.standard_normal(len(field)) + 1j * rng.standard_normal(len(field)))
-        corrected, _, _ = calibrate_phase(noisy, times, on_indices, linear_fit)
+        corrected, _, _ = calibrate_phase(noisy, times, on_indices, linear_fit, method=method)
         if normalize_amplitude:
-            corrected, _ = calibrate_amplitude(corrected, times, on_indices)
+            corrected, _ = calibrate_amplitude(corrected, times, on_indices, method=method)
         beam, _ = average_grid(corrected[measurement_indices], layout)
         aperture = aperture_from_beam(beam)
         amplitudes[trial] = np.abs(aperture)
