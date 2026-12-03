@@ -593,26 +593,72 @@ def rms_sensitivity(folder, nominal, axes, wavelength, diameter, block, samples,
 
 
 def tilt_diagnostics(folder, nominal, axes, wavelength, az_offset, el_offset, fit_result):
+    """Report the fitted phase plane and its equivalent beam-center displacement.
+
+    The IFFT convention gives a positive phase slope for a positive beam offset.
+    Az/El are the angular coordinates used in the input beam grid (arcmin).
+    """
     az, el = axes
     ax, ay, piston = nominal["coeff"]
     origin = np.array([az[len(az) // 2], el[len(el) // 2]])
     offset = np.array([az_offset, el_offset])
-    center = origin + np.array([ax, ay]) * wavelength / (2 * np.pi * ARCMIN)
+    residual = np.array([ax, ay]) * wavelength / (2 * np.pi * ARCMIN)
+    center = origin + residual
+    original_center = center + offset
+    total = np.hypot(*original_center)
     record = dict(
         tilt_x_rad_m=ax,
         tilt_y_rad_m=ay,
         piston_rad=piston,
+        tilt_x_deg_m=np.rad2deg(ax),
+        tilt_y_deg_m=np.rad2deg(ay),
+        piston_deg=np.rad2deg(piston),
+        wavelength_m=wavelength,
         fft_origin_az_arcmin=origin[0],
         fft_origin_el_arcmin=origin[1],
-        tilt_center_az_arcmin=center[0] + offset[0],
-        tilt_center_el_arcmin=center[1] + offset[1],
+        tilt_residual_az_arcmin=residual[0],
+        tilt_residual_el_arcmin=residual[1],
+        tilt_residual_total_arcmin=np.hypot(*residual),
+        tilt_center_shifted_az_arcmin=center[0],
+        tilt_center_shifted_el_arcmin=center[1],
+        applied_az_offset_arcmin=offset[0],
+        applied_el_offset_arcmin=offset[1],
+        tilt_center_az_arcmin=original_center[0],
+        tilt_center_el_arcmin=original_center[1],
+        tilt_center_total_arcmin=total,
+        tilt_center_az_arcsec=original_center[0] * 60,
+        tilt_center_el_arcsec=original_center[1] * 60,
+        tilt_center_total_arcsec=total * 60,
     )
+
+    print("\n--- 位相平面フィットと指向ずれの推定 ---")
+    print("phi(x,y) = a_x*x + a_y*y + c (x, y: m)")
+    print(f"a_x = {ax:+.8e} rad/m ({np.rad2deg(ax):+.6f} deg/m)")
+    print(f"a_y = {ay:+.8e} rad/m ({np.rad2deg(ay):+.6f} deg/m)")
+    print(f"c   = {piston:+.8e} rad ({np.rad2deg(piston):+.6f} deg)")
+    print(f"波長: {wavelength:.8f} m")
+
+    def print_offset(label, values):
+        print(f"{label}: Az={values[0]:+.6f}' ({values[0]*60:+.3f} arcsec), "
+              f"El={values[1]:+.6f}' ({values[1]*60:+.3f} arcsec), "
+              f"合成={np.hypot(*values):.6f}' ({np.hypot(*values)*60:.3f} arcsec)")
+
+    print_offset("位相傾斜に対応するずれ（FFT原点基準）", residual)
+    print_offset("FFT原点（移動後の座標）", origin)
+    print_offset("ビーム座標補正の戻し量", offset)
+    print_offset("ビーム中心の指向ずれ（元の観測座標基準）", original_center)
+    print("[INFO] 符号は元のビームマップ上のピーク位置（指向補正量）。Az/Elは入力ビームの座標規約に従います。")
     if fit_result is not None:
         fit_center = np.array(fit_result["parameters"][1:3]) + offset
+        difference = original_center - fit_center
         record.update(
             gauss_center_az_arcmin=fit_center[0],
             gauss_center_el_arcmin=fit_center[1],
-            difference_az_arcmin=center[0] + offset[0] - fit_center[0],
-            difference_el_arcmin=center[1] + offset[1] - fit_center[1],
+            difference_az_arcmin=difference[0],
+            difference_el_arcmin=difference[1],
         )
-    pd.DataFrame([record]).to_csv(folder / "tilt_pointing.csv", index=False)
+        print_offset("ガウスフィットによるビーム中心", fit_center)
+        print_offset("位相傾斜推定 − ガウスフィット", difference)
+    path = folder / "tilt_pointing.csv"
+    pd.DataFrame([record]).to_csv(path, index=False)
+    print(f"[INFO] 位相傾斜・指向ずれの推定結果: {path}")

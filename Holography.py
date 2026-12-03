@@ -39,6 +39,7 @@ from holography_mc import (calibrate_amplitude, calibrate_phase, grid_layout, av
 import errno
 import tempfile
 from io import BytesIO
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -57,6 +58,8 @@ plt.rcParams.update({
 })
 from matplotlib.ticker import MultipleLocator, MaxNLocator
 from holography_slice_report import SliceSection, save_slice_report
+from holography_diagnostics import (direction_comparison, on_diagnostics,
+                                    row_diagnostics, rms_sensitivity, tilt_diagnostics)
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from datetime import datetime, timedelta
 from scipy.optimize import curve_fit
@@ -1757,6 +1760,11 @@ if np.sum(fit_mask) < 10:
     raise ValueError(f"半径{FIT_RADIUS_MIN:g}–{FIT_RADIUS_MAX:g} mに位相傾斜のフィットに必要な画素がありません。")
 
 phase_tilt_only, plane, C_tilt = remove_phase_tilt(phase_unwrapped, X, Y, fit_mask)
+diag_dir = Path(OUT_DIR) / "systematics"
+diag_dir.mkdir(exist_ok=True)
+print(f"[INFO] 位相平面フィット範囲: 半径{FIT_RADIUS_MIN:g}–{FIT_RADIUS_MAX:g} m、{np.count_nonzero(fit_mask)}画素")
+tilt_diagnostics(diag_dir, {"coeff": C_tilt}, (tx_arcmin, ty_arcmin),
+                 wavelength, az_offset, el_offset, fit_result)
 
 # =========================
 # 鏡面マップ（振幅・位相）: 補正後(wrapped)版
@@ -2140,11 +2148,6 @@ print(f"[INFO] 中心のみマスクした鏡面誤差図（円あり）: {full_
 # =========================
 # 誤差要因診断（既存の開口面と同じフィット・マスク規約）
 # =========================
-from pathlib import Path
-from holography_diagnostics import (direction_comparison, on_diagnostics,
-                                    row_diagnostics, rms_sensitivity, tilt_diagnostics)
-diag_dir = Path(OUT_DIR) / "systematics"
-diag_dir.mkdir(exist_ok=True)
 nominal = dict(aperture=aperture, phase=phase_tilt_only, phase_before=phase_unwrapped,
                surface=surface_tilt_mm, coeff=C_tilt, x=x, y=y, X=X, Y=Y, radius=R,
                dx=dx, dy=dy, period_x=wavelength/dtheta_x, period_y=wavelength/dtheta_y,
@@ -2154,7 +2157,6 @@ pd.DataFrame([dict(frequency_mhz=args.frequency_mhz, full_rms_mm=rms_full_apertu
                    annulus_rms_mm=rms_annulus_tilt, aperture_dx_m=dx, aperture_dy_m=dy,
                    full_pixels=int(surface_full_aperture_mask.sum()), annulus_pixels=int(surface_rms_mask.sum()))]).to_csv(
                        os.path.join(OUT_DIR, "analysis_summary.csv"), index=False)
-tilt_diagnostics(diag_dir, nominal, axes_angles, wavelength, az_offset, el_offset, fit_result)
 status = []
 
 def run_diagnostic(name, function):

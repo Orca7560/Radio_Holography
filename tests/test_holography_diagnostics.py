@@ -1,4 +1,6 @@
 import tempfile
+from contextlib import redirect_stdout
+from io import StringIO
 import unittest
 from pathlib import Path
 
@@ -13,23 +15,31 @@ class HolographyDiagnosticsTests(unittest.TestCase):
     def test_direction_spacing_and_tilt_reference(self):
         wavelength = 3e8 / 8.448e9
         arcmin = np.pi / 10800
-        az = np.arange(-60., 61., 1.5)
-        el = np.arange(-58.5, 59., 3.)
+        az = np.arange(-60., 61., 1.5) + .35
+        el = np.arange(-58.5, 59., 3.) - .15
         x = (np.arange(len(az)) - len(az) // 2) * wavelength / (len(az) * 1.5 * arcmin)
         y = (np.arange(len(el)) - len(el) // 2) * wavelength / (len(el) * 3 * arcmin)
         X, Y = np.meshgrid(x, y)
-        true_ax, true_ay = .03, .02
-        field = (np.hypot(X, Y) < 16) * np.exp(1j * (true_ax * X + true_ay * Y))
+        true_ax, true_ay, true_piston = .03, -.02, .12
+        field = (np.hypot(X, Y) < 16) * np.exp(1j * (true_ax * X + true_ay * Y + true_piston))
         beam = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(field)))
         result = aperture_result(beam, az, el, wavelength, 32, 3)
         self.assertAlmostEqual(result['period_y'], wavelength / (3 * arcmin))
         self.assertAlmostEqual(result['period_x'], 2 * result['period_y'])
-        np.testing.assert_allclose(result['coeff'][:2], [true_ax, true_ay], atol=1e-12)
+        np.testing.assert_allclose(result['coeff'], [true_ax, true_ay, true_piston], atol=1e-12)
         with tempfile.TemporaryDirectory() as directory:
-            tilt_diagnostics(Path(directory), result, (az, el), wavelength, .1, -.2, None)
+            output = StringIO()
+            with redirect_stdout(output):
+                tilt_diagnostics(Path(directory), result, (az, el), wavelength, .1, -.2, None)
             row = pd.read_csv(Path(directory) / 'tilt_pointing.csv').iloc[0]
-            self.assertAlmostEqual(row.tilt_center_el_arcmin,
-                                   el[len(el)//2] + true_ay*wavelength/(2*np.pi*arcmin) - .2)
+            residual = np.array([true_ax, true_ay]) * wavelength / (2*np.pi*arcmin)
+            center = np.array([az[len(az)//2], el[len(el)//2]]) + residual + [.1, -.2]
+            np.testing.assert_allclose([row.tilt_residual_az_arcmin, row.tilt_residual_el_arcmin], residual)
+            np.testing.assert_allclose([row.tilt_center_az_arcmin, row.tilt_center_el_arcmin], center)
+            self.assertAlmostEqual(row.tilt_center_total_arcsec, np.hypot(*center) * 60)
+            self.assertAlmostEqual(row.piston_deg, np.rad2deg(true_piston))
+            self.assertIn('a_x = +3.00000000e-02 rad/m', output.getvalue())
+            self.assertIn(f"Az={center[0]:+.6f}'", output.getvalue())
 
     def test_classify_both_axes(self):
         df = pd.DataFrame({'Az_Rate_arcmin_s': [3, 3, -3, -3, 0],
