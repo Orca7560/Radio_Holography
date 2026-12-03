@@ -34,7 +34,7 @@ import argparse
 import atexit
 import shlex
 import json
-from holography_mc import (calibrate_amplitude, calibrate_phase, grid_layout, average_grid, aperture_from_beam,
+from holography_mc import (calibrate_amplitude, calibrate_phase, grid_layout, regular_grid_axis, average_grid, aperture_from_beam,
                            correct_aperture_phase, remove_phase_tilt, noise_sigmas, run_monte_carlo)
 import errno
 import tempfile
@@ -59,7 +59,7 @@ plt.rcParams.update({
 from matplotlib.ticker import MultipleLocator, MaxNLocator
 from holography_slice_report import SliceSection, save_slice_report
 from holography_diagnostics import (direction_comparison, on_diagnostics,
-                                    row_diagnostics, rms_sensitivity, tilt_diagnostics)
+                                    row_diagnostics, rms_sensitivity, tilt_diagnostics, pointing_consistency)
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from datetime import datetime, timedelta
 from scipy.optimize import curve_fit
@@ -1002,8 +1002,8 @@ def offset_map_peak(az, el, field, scan_mask, step_az, step_el):
     if not np.any(scan_mask):
         raise ValueError("ピーク位置を求めるoffset走査点がありません。")
     az, el, field = az[scan_mask], el[scan_mask], field[scan_mask]
-    x_axis = np.arange(az.min(), az.max() + step_az / 2, step_az)
-    y_axis = np.arange(el.min(), el.max() + step_el / 2, step_el)
+    x_axis = regular_grid_axis(az, step_az)
+    y_axis = regular_grid_axis(el, step_el)
     sums = np.zeros((len(y_axis), len(x_axis)), dtype=complex)
     counts = np.zeros(sums.shape, dtype=int)
     for x_value, y_value, value in zip(az, el, field):
@@ -1282,11 +1282,8 @@ if GENERATE_SLICES:
 # =========================
 # 格子化 (アベレージングによる強固なグリッド作成)
 # =========================
-az_min, az_max = np.min(Az), np.max(Az)
-el_min, el_max = np.min(El), np.max(El)
-
-tx_arcmin = np.arange(az_min, az_max + SCAN_STEP_AZ/2, SCAN_STEP_AZ)
-ty_arcmin = np.arange(el_min, el_max + SCAN_STEP_EL/2, SCAN_STEP_EL)
+tx_arcmin = regular_grid_axis(Az, SCAN_STEP_AZ)
+ty_arcmin = regular_grid_axis(El, SCAN_STEP_EL)
 
 tx = tx_arcmin * arcmin_to_rad
 ty = ty_arcmin * arcmin_to_rad
@@ -1765,6 +1762,14 @@ diag_dir.mkdir(exist_ok=True)
 print(f"[INFO] 位相平面フィット範囲: 半径{FIT_RADIUS_MIN:g}–{FIT_RADIUS_MAX:g} m、{np.count_nonzero(fit_mask)}画素")
 tilt_diagnostics(diag_dir, {"coeff": C_tilt}, (tx_arcmin, ty_arcmin),
                  wavelength, az_offset, el_offset, fit_result)
+if fit_result is not None:
+    def fit_reconstructed_beam(amplitude):
+        return evaluate_main_beam(amplitude, valid_cells, tx_arcmin, ty_arcmin, snr_grid,
+                                  BEAM_FIT_RADIUS_ARCMIN,
+                                  SNR_THRESHOLD if BEAM_FIT_USE_SNR_MASK else None)
+
+    pointing_consistency(diag_dir, aperture, plane, R, fit_mask, D, FIT_RADIUS_MAX,
+                         np.array([az_offset, el_offset]), fit_result, fit_reconstructed_beam)
 
 # =========================
 # 鏡面マップ（振幅・位相）: 補正後(wrapped)版

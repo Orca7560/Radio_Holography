@@ -662,3 +662,45 @@ def tilt_diagnostics(folder, nominal, axes, wavelength, az_offset, el_offset, fi
     path = folder / "tilt_pointing.csv"
     pd.DataFrame([record]).to_csv(path, index=False)
     print(f"[INFO] 位相傾斜・指向ずれの推定結果: {path}")
+
+
+def pointing_consistency(folder, aperture, plane, radius, fit_mask, diameter, fit_max,
+                         offset, fit_result, fit_beam):
+    """Test how measured nonplanar phase changes the same Gaussian beam-center estimator."""
+    plane_field = np.abs(aperture) * np.exp(1j * plane)
+    rim = (radius > fit_max) & (radius < diameter / 2)
+    cases = (
+        ("plane_only", plane_field),
+        ("measured_phase_on_fit_annulus", np.where(fit_mask, aperture, plane_field)),
+        ("rim_phase_replaced_by_plane", np.where(rim, plane_field, aperture)),
+        ("physical_aperture_only", np.where(radius < diameter / 2, aperture, 0)),
+    )
+    center = np.asarray(fit_result["parameters"][1:3]) + offset
+    rows = []
+
+    def record(name, result):
+        position = np.asarray(result["parameters"][1:3]) + offset
+        delta = position - center
+        rows.append(dict(case=name, az_arcmin=position[0], el_arcmin=position[1],
+                         delta_az_arcsec=delta[0] * 60, delta_el_arcsec=delta[1] * 60,
+                         delta_total_arcsec=np.hypot(*delta) * 60,
+                         residual_rms_fraction=result["residual_rms_fraction"]))
+
+    record("original", fit_result)
+    for name, field in cases:
+        beam = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(field)))
+        try:
+            result = fit_beam(np.abs(beam))
+        except (ValueError, RuntimeError) as exc:
+            print(f"[WARN] Pointing consistency {name}: {exc}")
+            continue
+        record(name, result)
+    table = pd.DataFrame(rows)
+    table.to_csv(folder / "pointing_consistency.csv", index=False)
+    n_folded = np.count_nonzero(fit_mask & (np.abs(np.angle(aperture)) > np.deg2rad(135)))
+    print(f"[INFO] 位相平面フィット内の180度補正画素数: {n_folded}/{np.count_nonzero(fit_mask)}")
+    print(f"[INFO] 開口面から再計算したビーム中心（外周: {fit_max:g}–{diameter/2:g} m）:")
+    for row in rows:
+        print(f"  {row['case']}: Az={row['az_arcmin']:+.6f}', El={row['el_arcmin']:+.6f}', "
+              f"元のガウス中心との差={row['delta_total_arcsec']:.3f} arcsec")
+    print(f"[INFO] 位相傾斜とビーム中心の比較: {folder / 'pointing_consistency.csv'}")

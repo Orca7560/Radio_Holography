@@ -55,6 +55,21 @@ def calibrate_amplitude(field, times, on_indices, method="linear"):
     return corrected / reference, reference
 
 
+def regular_grid_axis(values, step):
+    """Anchor the lattice to the most common sampling phase, not a partial edge exposure."""
+    values = np.asarray(values, dtype=float)
+    # Identify the dominant phase modulo the grid interval; tolerate PRD rounding.
+    phases = np.remainder(values / step, 1.0)
+    bins_per_step = 1000
+    bins = np.rint(phases * bins_per_step).astype(int) % bins_per_step
+    mode = np.bincount(bins, minlength=bins_per_step).argmax()
+    reference = mode / bins_per_step
+    residual = (phases[bins == mode] - reference + 0.5) % 1.0 - 0.5
+    origin = (reference + np.median(residual)) * step
+    indices = np.rint((values - origin) / step).astype(int)
+    return origin + step * np.arange(indices.min(), indices.max() + 1)
+
+
 def grid_layout(az, el, x_axis, y_axis):
     """Cache exactly the nearest-cell assignment and nearest gap filling."""
     ix = np.array([np.argmin(np.abs(x_axis - value)) for value in az])

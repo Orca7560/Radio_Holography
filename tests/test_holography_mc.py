@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from scipy.interpolate import griddata
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from holography_mc import (average_grid, grid_layout, calibrate_phase,
+from holography_mc import (average_grid, grid_layout, regular_grid_axis, calibrate_phase,
                            correct_aperture_phase, remove_phase_tilt,
                            run_monte_carlo, noise_sigmas)
 
@@ -27,6 +27,13 @@ class MonteCarloTests(unittest.TestCase):
             self.field, np.full(6, sigma), self.times, self.on, np.arange(6),
             self.layout, self.x, self.y, self.mask, [self.mask], .0355,
             trials=5, seed=seed, linear_fit=linear)
+
+    def test_grid_axis_ignores_partial_edge_sampling_phase(self):
+        regular = np.tile(np.arange(-60., 61., 1.5), 3)
+        values = np.r_[regular, -62.625, 62.475]
+        axis = np.arange(-63., 64., 1.5)
+        np.testing.assert_allclose(regular_grid_axis(values, 1.5), axis, atol=1e-12)
+        np.testing.assert_allclose(regular_grid_axis(values - .37, 1.5), axis - .37, atol=1e-12)
 
     def test_gridding_matches_original(self):
         values = np.array([1+2j, 3+1j, 4-1j, 2-3j, 1j, 5j])
