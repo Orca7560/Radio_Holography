@@ -535,18 +535,16 @@ def format_field_slice_figure(fig, axes, db_min):
 
 
 def draw_aperture_radius_lines(ax, diameter, fixed_coordinate=0.0, *, vertical_profile=False):
-    """Mark the antenna radius and the design illumination boundary."""
+    """Mark where the slice crosses the aperture and illumination circles."""
     draw_line = ax.axhline if vertical_profile else ax.axvline
-    for position in (-diameter / 2, diameter / 2):
-        draw_line(position, color="black", linestyle="-", linewidth=1.6,
-                  zorder=2)
-    # Mark the intersection of the 0.9R illumination boundary with the slice.
-    design_radius = 0.9 * diameter / 2
-    if abs(fixed_coordinate) < design_radius:
-        transition = np.sqrt(design_radius**2 - fixed_coordinate**2)
-        for position in (-transition, transition):
-            draw_line(position, color="black", linestyle=(0, (4, 3)), linewidth=1.4,
-                      zorder=2)
+    aperture_radius = diameter / 2
+    for radius, style, width in ((aperture_radius, "-", 1.6),
+                                 (0.9 * aperture_radius, (0, (4, 3)), 1.4)):
+        if abs(fixed_coordinate) > radius:
+            continue
+        edge = np.sqrt(radius**2 - fixed_coordinate**2)
+        for position in (-edge, edge) if edge > 0 else (0.0,):
+            draw_line(position, color="black", linestyle=style, linewidth=width, zorder=2)
 
 
 def shade_aperture_slice_center(ax, fixed_coordinate, center_size=3.0):
