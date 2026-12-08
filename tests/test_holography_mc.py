@@ -7,7 +7,7 @@ from scipy.interpolate import griddata
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from holography_mc import (average_grid, grid_layout, regular_grid_axis, calibrate_phase,
                            correct_aperture_phase, remove_phase_tilt,
-                           run_monte_carlo, noise_sigmas)
+                           run_monte_carlo, noise_sigmas, SliceNoiseStatistics)
 
 
 class MonteCarloTests(unittest.TestCase):
@@ -84,6 +84,15 @@ class MonteCarloTests(unittest.TestCase):
         np.testing.assert_array_equal(imputed, [False, False, True, False])
         with self.assertRaises(ValueError):
             noise_sigmas([1, 1], [10, 0], [.5, 10])
+
+    def test_slice_noise_std_in_db_and_across_phase_wrap(self):
+        stats = SliceNoiseStatistics((2,), 20)
+        stats.add(np.array([1.0, 2.0]), np.deg2rad([179, 10]))
+        stats.add(np.array([2.0, 2.0]), np.deg2rad([-179, 10]))
+        amplitude, phase = stats.errors(np.array([True, False]))
+        self.assertAlmostEqual(amplitude[0], 20 * np.log10(2) / np.sqrt(2))
+        self.assertAlmostEqual(phase[0], 1.0, places=4)
+        self.assertTrue(np.isnan(amplitude[1]) and np.isnan(phase[1]))
 
     def test_phase_error_high_snr(self):
         rng = np.random.default_rng(4)

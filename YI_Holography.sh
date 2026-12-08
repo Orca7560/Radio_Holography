@@ -166,6 +166,7 @@ Holography.py 関連:
   --slice-beam                  ビーム断面を出力する（--beam-slice も可）
   --slice-aperture              開口面断面を出力する
   --slice-range M               開口面断面の表示範囲 ±M [m]
+  --slice-error-trials N        断面のSNR由来1σのMC試行数（既定: 200、0で非表示）
   --slice-aperture-amp          開口面振幅断面を追加出力する
   --beam                        中央ビーム断面を出力する
   --no-slice                    ビーム/開口面のスライス出力を両方OFFにする
@@ -256,7 +257,7 @@ while [[ $# -gt 0 ]]; do
         --scan-band) SCAN_BAND="$2"; shift 2 ;;
         --invert-lag-sign) INVERT_LAG_SIGN="true"; shift ;;
         --exclude-center-crossings) EXCLUDE_CENTER_CROSSINGS="true"; shift ;;
-        --mc-trials|--mc-seed)
+        --mc-trials|--mc-seed|--slice-error-trials)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "[ERROR] $1 には整数が必要です。" >&2; exit 1; }
             HOLOGRAPHY_MC_OPTS+=("$1" "$2"); shift 2 ;;
         --polar) POLAR="true"; shift ;;

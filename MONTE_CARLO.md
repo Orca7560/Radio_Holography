@@ -16,6 +16,14 @@ YI_Holography.sh、autoHolo.shにも同じ2オプションを指定できます�
 ./autoHolo.sh I26184Y --antenna 32 --mc-trials 300 --mc-seed 42
 ```
 
+## スライスのエラーバー
+
+`--slice-beam` または `--slice-aperture` を指定すると、既定で200回の試行から振幅と位相の1σを計算します。`--slice-error-trials N` で試行数を変更でき、`0` でエラーバーを省略できます。シードの既定値は0で、`--mc-seed` で変更できます。
+
+振幅は表示と同じdB換算での標本標準偏差、位相は角度の折り返しを考慮した円統計の標準偏差です。dB基準振幅と座標は通常解析で決めた値を使います。試行ごとにON補正と複素格子平均を行い、開口面の断面ではさらに欠損セル補間、IFFT、180度補正と位相平面の再推定を行います。積分済みビームでは入力の格子点SNRに基づく雑音を伝播します。積分前の個別ON補正の不確かさは元の観測ファイルが必要です。
+
+誤差は個別図と `pdf/slice_report.pdf` に描き、`slice/slices.csv` と `aperture_amplitude_slice/slices.csv` の `amplitude_db_sigma`、`phase_deg_sigma` に保存します。エラーバーは独立な熱雑音を仮定した点ごとの推定値です。
+
 ## 計算内容
 
 各元測定点（ON 点を含む）の複素相関値を B=A exp(i phi) とし、実部と虚部に独立なガウス雑音を加えます。

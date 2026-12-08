@@ -113,25 +113,87 @@ def remove_phase_tilt(phase, x, y, fit_mask):
     return phase - plane, plane, coefficients
 
 
-def noise_sigmas(amplitude, snr, length, snr_definition="quadrature"):
-    """Convert the stated SNR noise convention to per-quadrature SD."""
-    factors = {"quadrature": 1.0, "mean-amplitude": np.sqrt(2 / np.pi)}
-    if snr_definition not in factors:
+def quadrature_sigma(amplitude, snr, snr_definition):
+    """Convert SNR to per-quadrature SD, leaving unusable measurements as NaN."""
+    factor = {"quadrature": 1.0, "mean-amplitude": np.sqrt(2 / np.pi)}[snr_definition]
+    amplitude, snr = np.asarray(amplitude, dtype=float), np.asarray(snr, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        sigma = factor * amplitude / snr
+    valid = np.isfinite(snr) & (snr > 0) & np.isfinite(sigma) & (sigma > 0)
+    return np.where(valid, sigma, np.nan)
+
+
+def noise_sigmas(amplitude, snr, length, snr_definition="quadrature", *, allow_missing=False):
+    """Estimate per-quadrature SD, filling invalid estimates from equal exposures."""
+    if snr_definition not in ("quadrature", "mean-amplitude"):
         raise ValueError(f"Unknown SNR definition: {snr_definition}")
-    amplitude, snr, length = map(lambda v: np.asarray(v, dtype=float), (amplitude, snr, length))
+    amplitude, length = np.asarray(amplitude, dtype=float), np.asarray(length, dtype=float)
     if not np.all(np.isfinite(amplitude) & (amplitude >= 0) & np.isfinite(length) & (length > 0)):
         raise ValueError('Monte Carlo requires finite nonnegative Amp and positive Length.')
-    valid = np.isfinite(snr) & (snr > 0) & (amplitude > 0)
-    sigma = np.full(amplitude.shape, np.nan)
-    sigma[valid] = factors[snr_definition] * amplitude[valid] / snr[valid]
-    valid &= np.isfinite(sigma) & (sigma > 0)
+    sigma = quadrature_sigma(amplitude, snr, snr_definition)
+    valid = np.isfinite(sigma)
     imputed = ~valid
     for index in np.flatnonzero(imputed):
         peers = valid & np.isclose(length, length[index], rtol=0, atol=1e-6)
         if not np.any(peers):
+            if allow_missing:
+                continue
             raise ValueError(f'No valid A/SNR at Length={length[index]:g} s to estimate noise for point {index}.')
         sigma[index] = np.median(sigma[peers])
-    return sigma, imputed
+    return sigma, imputed & np.isfinite(sigma)
+
+
+def noisy_grids(field, sigma, times, on_indices, measurement_indices, layout,
+                trials, seed, linear_fit=False, normalize_amplitude=False, method="linear"):
+    """Draw independent quadrature noise and apply the same ON calibration and gridding."""
+    rng = np.random.default_rng(seed)
+    for _ in range(trials):
+        noisy = field + sigma * (rng.standard_normal(len(field)) + 1j * rng.standard_normal(len(field)))
+        corrected, _, _ = calibrate_phase(noisy, times, on_indices, linear_fit, method=method)
+        if normalize_amplitude:
+            corrected, _ = calibrate_amplitude(corrected, times, on_indices, method=method)
+        yield average_grid(corrected[measurement_indices], layout)
+
+
+class SliceNoiseStatistics:
+    """Streaming sample SD of dB amplitude and circular SD of phase."""
+
+    def __init__(self, shape, db_factor):
+        self.db_factor = db_factor
+        self.count = 0
+        self.mean_db = np.zeros(shape)
+        self.sum_squared = np.zeros(shape)
+        self.phase_sum = np.zeros(shape, dtype=complex)
+
+    def add(self, amplitude, phase):
+        # The plot reference is fixed, so its logarithm cancels from the SD.
+        amplitude_db = self.db_factor * np.log10(np.maximum(amplitude, np.finfo(float).tiny))
+        self.count += 1
+        delta = amplitude_db - self.mean_db
+        self.mean_db += delta / self.count
+        self.sum_squared += delta * (amplitude_db - self.mean_db)
+        self.phase_sum += np.exp(1j * phase)
+
+    def errors(self, valid):
+        amplitude_std = np.sqrt(np.maximum(self.sum_squared, 0) / (self.count - 1))
+        resultant = np.abs(self.phase_sum) / self.count
+        phase_std = np.rad2deg(np.sqrt(-2 * np.log(np.clip(resultant, np.finfo(float).tiny, 1))))
+        return np.where(valid, amplitude_std, np.nan), np.where(valid, phase_std, np.nan)
+
+
+def slice_noise_errors(grids, beam_valid, aperture_valid, x, y, fit_mask, db_factor):
+    """Propagate the same trials into beam cells and tilt-corrected aperture slices."""
+    beam_stats = None if beam_valid is None else SliceNoiseStatistics(beam_valid.shape, db_factor)
+    aperture_stats = None if aperture_valid is None else SliceNoiseStatistics(aperture_valid.shape, db_factor)
+    for beam, raw in grids:
+        if beam_stats is not None:
+            beam_stats.add(np.abs(raw), np.angle(raw))
+        if aperture_stats is not None:
+            aperture = aperture_from_beam(beam)
+            phase, _, _ = remove_phase_tilt(correct_aperture_phase(aperture), x, y, fit_mask)
+            aperture_stats.add(np.abs(aperture), phase)
+    return (None if beam_stats is None else beam_stats.errors(beam_valid),
+            None if aperture_stats is None else aperture_stats.errors(aperture_valid))
 
 
 def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout,
@@ -142,7 +204,6 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
     Geometry, peak shift, gridding assignment, ON membership and RMS masks are
     fixed at their nominal values. Every trial refits the ON phase and tilt.
     """
-    rng = np.random.default_rng(seed)
     shape = layout[1].shape
     amplitudes = np.empty((trials,) + shape)
     raw_phases = np.empty_like(amplitudes)
@@ -157,12 +218,9 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
     nominal_phase = np.angle(nominal_aperture)
     nominal_branch = np.abs(nominal_phase) > np.deg2rad(135)
     branch_count = np.zeros(shape, dtype=int)
-    for trial in range(trials):
-        noisy = field + sigma * (rng.standard_normal(len(field)) + 1j * rng.standard_normal(len(field)))
-        corrected, _, _ = calibrate_phase(noisy, times, on_indices, linear_fit, method=method)
-        if normalize_amplitude:
-            corrected, _ = calibrate_amplitude(corrected, times, on_indices, method=method)
-        beam, _ = average_grid(corrected[measurement_indices], layout)
+    grids = noisy_grids(field, sigma, times, on_indices, measurement_indices, layout,
+                        trials, seed, linear_fit, normalize_amplitude, method)
+    for trial, (beam, _) in enumerate(grids):
         aperture = aperture_from_beam(beam)
         amplitudes[trial] = np.abs(aperture)
         raw_phases[trial] = np.angle(aperture)

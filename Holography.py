@@ -35,7 +35,8 @@ import atexit
 import shlex
 import json
 from holography_mc import (calibrate_amplitude, calibrate_phase, grid_layout, regular_grid_axis, average_grid, aperture_from_beam,
-                           correct_aperture_phase, remove_phase_tilt, noise_sigmas, run_monte_carlo)
+                           correct_aperture_phase, remove_phase_tilt, noise_sigmas, run_monte_carlo,
+                           noisy_grids, quadrature_sigma, slice_noise_errors)
 import errno
 import tempfile
 from io import BytesIO
@@ -282,6 +283,10 @@ parser.add_argument(
     help="熱雑音のモンテカルロ試行回数（既定: 0=実行しない、実行時は2以上。例: 300）。",
 )
 parser.add_argument(
+    "--slice-error-trials", type=int, default=200, metavar="N",
+    help="断面のSNR由来1σを求めるMC試行数（既定: 200、0で非表示）。鏡面RMSの --mc-trials とは独立。",
+)
+parser.add_argument(
     "--mc-seed", type=int, default=None, metavar="SEED",
     help="モンテカルロ乱数のシード（0以上の整数）。同じ入力・設定・シードで再現可能。",
 )
@@ -313,6 +318,8 @@ if not np.isfinite(args.frequency_mhz) or args.frequency_mhz <= 0:
 
 if args.mc_trials != 0 and args.mc_trials < 2:
     parser.error("--mc-trials は0（無効）または2以上にしてください。")
+if args.slice_error_trials != 0 and args.slice_error_trials < 2:
+    parser.error("--slice-error-trials は0（無効）または2以上にしてください。")
 if args.mc_seed is not None and args.mc_seed < 0:
     parser.error("--mc-seed は0以上にしてください。")
 
@@ -549,17 +556,46 @@ def shade_aperture_slice_center(ax, fixed_coordinate, center_size=3.0):
         ax.axvspan(-half_width, half_width, color="0.85", zorder=0)
 
 
-def draw_aperture_slice(axes, coord, linear, phase, fixed_coord, axis_name, diameter, db_min, slice_range):
+def slice_error_cut(errors, index, along_rows):
+    if errors is None:
+        return None, None
+    return tuple(values[index, :] if along_rows else values[:, index] for values in errors)
+
+
+def plot_slice_errorbars(ax, coordinates, values, errors, *, wrapped=False, vertical=False):
+    if errors is None:
+        return
+    valid = np.isfinite(values) & np.isfinite(errors) & (errors > 0)
+    if not np.any(valid):
+        return
+    coordinates, values, errors = coordinates[valid], values[valid], errors[valid]
+    style = {"colors": "#426d87", "linewidth": 0.9, "alpha": 0.8, "zorder": 1.8}
+    lines = ax.hlines if vertical else ax.vlines
+    if wrapped:
+        errors = np.minimum(errors, 180)
+        lower, upper = values - errors, values + errors
+        lines(coordinates, np.maximum(lower, -180), np.minimum(upper, 180), **style)
+        below, above = lower < -180, upper > 180
+        lines(coordinates[below], lower[below] + 360, 180, **style)
+        lines(coordinates[above], -180, upper[above] - 360, **style)
+    else:
+        lines(coordinates, values - errors, values + errors, **style)
+
+
+def draw_aperture_slice(axes, coord, linear, phase, fixed_coord, axis_name, diameter, db_min, slice_range,
+                        errors=(None, None)):
     finite = linear[np.isfinite(linear)]
     reference = np.max(finite) if finite.size else np.nan
     with np.errstate(divide="ignore", invalid="ignore"):
         amplitude_db = amplitude_to_db(linear, reference)
     axes[0].plot(coord, np.where(np.isfinite(amplitude_db), amplitude_db, np.nan),
                  "o-", color="black", markersize=3, linewidth=1.2)
+    plot_slice_errorbars(axes[0], coord, amplitude_db, errors[0])
     axes[0].set_ylabel("Amplitude [dB]")
     axes[0].set_ylim(db_min, 2)
     axes[0].yaxis.set_major_locator(MultipleLocator(10))
     axes[1].plot(coord, phase, "o-", color="black", markersize=3, linewidth=1.2)
+    plot_slice_errorbars(axes[1], coord, phase, errors[1])
     axes[1].axhline(0, color="black", linewidth=0.8, linestyle="--")
     axes[1].set_xlabel(f"{axis_name.lower()} [m]")
     axes[1].set_ylabel("Phase [deg]")
@@ -574,7 +610,7 @@ def draw_aperture_slice(axes, coord, linear, phase, fixed_coord, axis_name, diam
 
 
 def save_aperture_amplitude_slices(x_axis, y_axis, field, diameter, center_size,
-                                   output_dir, db_min, phase_degrees, slice_range=20.0):
+                                   output_dir, db_min, phase_degrees, slice_range=20.0, errors=None):
     """Plot amplitude above corrected phase on the native grid."""
     amplitude = np.abs(field)
     def normalize_slice(linear):
@@ -614,8 +650,11 @@ def save_aperture_amplitude_slices(x_axis, y_axis, field, diameter, center_size,
             values, reference = normalize_slice(linear)
             phase = phase_degrees[index, :] if axis_name == "X" else phase_degrees[:, index]
             fig, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True)
+            amplitude_error, phase_error = slice_error_cut(errors, index, axis_name == "X")
             draw(axes[0], coord, values, fixed)
+            plot_slice_errorbars(axes[0], coord, values, amplitude_error)
             axes[1].plot(coord, phase, "o-", color="black", markersize=3, linewidth=1.2)
+            plot_slice_errorbars(axes[1], coord, phase, phase_error)
             shade_aperture_slice_center(axes[1], fixed)
             draw_aperture_radius_lines(axes[1], diameter, fixed)
             axes[1].axhline(0, color="black", linestyle="--", linewidth=0.8)
@@ -629,8 +668,10 @@ def save_aperture_amplitude_slices(x_axis, y_axis, field, diameter, center_size,
             records.append(pd.DataFrame({
                 "slice_axis": axis_name, "fixed_coordinate_m": fixed,
                 "coordinate_m": coord, "radius_m": np.hypot(coord, fixed),
-                "amplitude": linear, "amplitude_db": values,
-                "reference_amplitude": reference, "db_factor": DB_FACTOR}))
+                "amplitude": linear, "amplitude_db": values, "phase_deg": phase,
+                "reference_amplitude": reference, "db_factor": DB_FACTOR,
+                "amplitude_db_sigma": np.nan if amplitude_error is None else amplitude_error,
+                "phase_deg_sigma": np.nan if phase_error is None else phase_error}))
             if counter == len(selected) or counter % 10 == 0:
                 print(f"[INFO] 開口面振幅断面 {axis_name}: {counter}/{len(selected)}", flush=True)
     pd.concat(records, ignore_index=True).to_csv(os.path.join(root, "slices.csv"), index=False)
@@ -644,11 +685,16 @@ def save_aperture_amplitude_slices(x_axis, y_axis, field, diameter, center_size,
         y_values, _ = normalize_slice(amplitude[:, ix])
         draw(axes[0, 0], x_axis, x_values, y_axis[iy])
         draw(axes[0, 1], y_axis, y_values, x_axis[ix])
-        for ax, coord, phase, fixed, label in (
-            (axes[1, 0], x_axis, phase_degrees[iy, :], y_axis[iy], "x [m]"),
-            (axes[1, 1], y_axis, phase_degrees[:, ix], x_axis[ix], "y [m]"),
+        x_errors = slice_error_cut(errors, iy, True)
+        y_errors = slice_error_cut(errors, ix, False)
+        plot_slice_errorbars(axes[0, 0], x_axis, x_values, x_errors[0])
+        plot_slice_errorbars(axes[0, 1], y_axis, y_values, y_errors[0])
+        for ax, coord, phase, fixed, label, phase_error in (
+            (axes[1, 0], x_axis, phase_degrees[iy, :], y_axis[iy], "x [m]", x_errors[1]),
+            (axes[1, 1], y_axis, phase_degrees[:, ix], x_axis[ix], "y [m]", y_errors[1]),
         ):
             ax.plot(coord, phase, "o-", color="black", markersize=3, linewidth=1.2)
+            plot_slice_errorbars(ax, coord, phase, phase_error)
             shade_aperture_slice_center(ax, fixed)
             draw_aperture_radius_lines(ax, diameter, fixed)
             ax.set(xlabel=label, ylabel="Phase [deg]", ylim=(-180, 180))
@@ -664,7 +710,7 @@ def save_aperture_amplitude_slices(x_axis, y_axis, field, diameter, center_size,
 
 
 def save_aperture_map_slices(x_axis, y_axis, field, phase_degrees,
-                             diameter, output_dir, db_min, slice_range=20.0):
+                             diameter, output_dir, db_min, slice_range=20.0, errors=None):
     """Place y cuts to the left and x cuts below matching aperture maps.
 
     All amplitude panels share the full-field peak as their reference.
@@ -688,9 +734,11 @@ def save_aperture_map_slices(x_axis, y_axis, field, phase_degrees,
     def add_axes(left, bottom, panel_width, panel_height):
         return fig.add_axes([left/width, bottom/height,
                              panel_width/width, panel_height/height])
-    for offset, values, cmap, lower, upper, label, title in (
-        (0.0, amplitude_db, "inferno", db_min, 0, "Amplitude [dB]", "Amplitude"),
-        (9.8, phase_wrapped, "twilight", -180, 180, "Phase [deg]", "Phase (tilt removed)"),
+    x_errors = slice_error_cut(errors, iy, True)
+    y_errors = slice_error_cut(errors, ix, False)
+    for offset, values, cmap, lower, upper, label, title, error_index in (
+        (0.0, amplitude_db, "inferno", db_min, 0, "Amplitude [dB]", "Amplitude", 0),
+        (9.8, phase_wrapped, "twilight", -180, 180, "Phase [deg]", "Phase (tilt removed)", 1),
     ):
         left, bottom = offset + 3.1, 2.8
         ax_map = add_axes(left, bottom, side, side)
@@ -711,6 +759,9 @@ def save_aperture_map_slices(x_axis, y_axis, field, phase_degrees,
                   markersize=3, linewidth=1.0)
         ax_x.plot(x_axis, values[iy, :], "o-", color="black",
                   markersize=3, linewidth=1.0)
+        plot_slice_errorbars(ax_y, y_axis, values[:, ix], y_errors[error_index],
+                             wrapped=error_index == 1, vertical=True)
+        plot_slice_errorbars(ax_x, x_axis, values[iy, :], x_errors[error_index], wrapped=error_index == 1)
         ax_y.set(ylim=(-limit, limit), xlim=(lower, upper),
                  xlabel=label, ylabel="y [m]")
         ax_x.set(xlim=(-limit, limit), ylim=(lower, upper),
@@ -995,7 +1046,8 @@ else:
 # 変数抽出 ＆ 空間ズレ補正 ＆ 位相補正
 # =========================
 E, Az, El, SNR = df["E"].values, df["Az"].values, df["El"].values, df["SNR"].values
-times_sec = df["Epoch"].to_numpy(dtype="datetime64[ns]").astype(np.int64) / 1e9  
+input_times_sec = df["Epoch"].to_numpy(dtype="datetime64[ns]").astype(np.int64) / 1e9
+times_sec = input_times_sec
 
 def offset_map_peak(az, el, field, scan_mask, step_az, step_el):
     """Peak of observed complex-averaged raster cells, excluding stationary ON."""
@@ -1301,11 +1353,14 @@ np.savez_compressed(os.path.join(OUT_DIR, "gridding_diagnostic.npz"), count=coun
 beam_grid_amp = np.abs(beam_grid)
 
 
-def draw_beam_slice(axes, coord, amp_db, phase_deg, valid, axis_name):
+def draw_beam_slice(axes, coord, amp_db, phase_deg, valid, axis_name, errors=(None, None)):
     for ax, values in zip(axes, (amp_db, phase_deg)):
-        ax.plot(coord, np.where(valid, values, np.nan),
+        plotted = np.clip(values, DB_MIN, 0) if ax is axes[0] else values
+        ax.plot(coord, np.where(valid, plotted, np.nan),
                 "o-", color="black", markersize=3, linewidth=1.0)
         ax.grid(True, linestyle="--", alpha=0.5)
+    plot_slice_errorbars(axes[0], coord, np.where(valid, amp_db, np.nan), errors[0])
+    plot_slice_errorbars(axes[1], coord, np.where(valid, phase_deg, np.nan), errors[1], wrapped=True)
     axes[0].set_ylabel("Amplitude [dB]")
     axes[0].set_ylim(DB_MIN, 2.0)
     axes[0].yaxis.set_major_locator(MultipleLocator(10))
@@ -1316,15 +1371,17 @@ def draw_beam_slice(axes, coord, amp_db, phase_deg, valid, axis_name):
 
 
 def save_bidirectional_beam_slices(beam, occupied, az_axis, el_axis,
-                                   reference, output_dir):
+                                   reference, output_dir, errors=None):
     """Plot both native-grid directions, leaving unmeasured cells as gaps."""
     if not np.isfinite(reference) or reference <= 0:
         reference = 1.0
-    amplitude_db = np.clip(amplitude_to_db(np.abs(beam), reference), DB_MIN, 0)
+    linear_amplitude = np.abs(beam)
+    amplitude_db = amplitude_to_db(linear_amplitude, reference)
     phase_deg = np.angle(beam, deg=True)
-    for axis_name, coord, fixed_axis, amp, phase, valid in (
-        ("Az", az_axis, el_axis, amplitude_db, phase_deg, occupied),
-        ("El", el_axis, az_axis, amplitude_db.T, phase_deg.T, occupied.T),
+    records = []
+    for axis_name, coord, fixed_axis, linear, amp, phase, valid in (
+        ("Az", az_axis, el_axis, linear_amplitude, amplitude_db, phase_deg, occupied),
+        ("El", el_axis, az_axis, linear_amplitude.T, amplitude_db.T, phase_deg.T, occupied.T),
     ):
         fixed_name = "El" if axis_name == "Az" else "Az"
         directory = os.path.join(output_dir, f"along_{axis_name}_fixed_{fixed_name}")
@@ -1333,7 +1390,18 @@ def save_bidirectional_beam_slices(beam, occupied, az_axis, el_axis,
             if not np.any(valid[index]):
                 continue
             fig, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True)
-            draw_beam_slice(axes, coord, amp[index], phase[index], valid[index], axis_name)
+            amplitude_error, phase_error = slice_error_cut(errors, index, axis_name == "Az")
+            draw_beam_slice(axes, coord, amp[index], phase[index], valid[index], axis_name,
+                            (amplitude_error, phase_error))
+            measured = valid[index] & (linear[index] > 0)
+            records.append(pd.DataFrame(dict(slice_axis=axis_name, fixed_coordinate_arcmin=fixed,
+                                             coordinate_arcmin=coord, observed=valid[index],
+                                             amplitude=np.where(valid[index], linear[index], np.nan),
+                                             amplitude_db=np.where(measured, amp[index], np.nan),
+                                             phase_deg=np.where(measured, phase[index], np.nan),
+                                             amplitude_db_sigma=np.nan if amplitude_error is None else amplitude_error,
+                                             phase_deg_sigma=np.nan if phase_error is None else phase_error,
+                                             reference_amplitude=reference, db_factor=DB_FACTOR)))
             format_field_slice_figure(fig, axes, DB_MIN)
             label = f"{fixed_name}{index:03d}_{fixed:+.3f}arcmin"
             label = label.replace("+", "p").replace("-", "m").replace(".", "_")
@@ -1341,11 +1409,8 @@ def save_bidirectional_beam_slices(beam, occupied, az_axis, el_axis,
             plt.close(fig)
         print(f"[INFO] Beam {axis_name} slices: {directory}")
 
-
-if GENERATE_SLICES:
-    save_bidirectional_beam_slices(
-        beam_grid_raw, valid_cells, tx_arcmin, ty_arcmin,
-        np.nanmax(np.abs(E_corr)), SLICE_DIR)
+    if records:
+        pd.concat(records, ignore_index=True).to_csv(os.path.join(output_dir, "slices.csv"), index=False)
 
 
 def check_beam_power(beam, occupied, az_axis, el_axis, diameter, wavelength,
@@ -1879,10 +1944,51 @@ phase_deg_2d = np.rad2deg(phase_after)
 # 外側も表示するため np.where によるマスクを外す
 phase_deg_masked = phase_deg_2d
 
+beam_slice_errors, aperture_slice_errors = None, None
+make_aperture_slices = GENERATE_APERTURE_SLICES or args.slice_aperture_amp
+if args.slice_error_trials and (GENERATE_SLICES or make_aperture_slices):
+    used_indices = np.union1d(measurement_indices, on_idx)
+    if integrated_beam:
+        sigma_used = quadrature_sigma(df["Amp"].to_numpy()[used_indices],
+                                      df["SNR"].to_numpy()[used_indices], "mean-amplitude")
+    else:
+        sigma_used, imputed = noise_sigmas(df["Amp"].to_numpy()[used_indices],
+                                         df["SNR"].to_numpy()[used_indices],
+                                         df["Length"].to_numpy()[used_indices],
+                                         args.mc_snr_definition, allow_missing=True)
+        if np.any(imputed):
+            print(f"[INFO] 断面MC: {imputed.sum()}点の雑音を同じ積分時間の有効点の中央値で推定しました。")
+    unknown = used_indices[~np.isfinite(sigma_used)]
+    if np.any(np.isin(on_idx, unknown)):
+        print("[WARN] 断面MC: ON点の雑音を推定できないためエラーバーを省略します。")
+    else:
+        beam_valid = None
+        if GENERATE_SLICES:
+            unknown_cells = np.bincount(mc_layout[0][np.isin(measurement_indices, unknown)],
+                                        minlength=count_grid.size).reshape(count_grid.shape)
+            beam_valid = valid_cells & (unknown_cells == 0) & (np.abs(beam_grid_raw) > 0)
+        aperture_valid = (aperture_amp > 0) if make_aperture_slices and not unknown.size else None
+        if unknown.size:
+            print(f"[WARN] 断面MC: {unknown.size}点の雑音を推定できません。該当ビームセルと開口面のエラーバーを省略します。")
+        if (beam_valid is not None and np.any(beam_valid)) or aperture_valid is not None:
+            sigma = np.zeros(len(E))
+            sigma[used_indices] = np.nan_to_num(sigma_used, nan=0.0)
+            seed = 0 if args.mc_seed is None else args.mc_seed
+            grids = noisy_grids(E, sigma, input_times_sec, on_idx, measurement_indices, mc_layout, args.slice_error_trials, seed,
+                                ON_PHASE_LINEAR_FIT, normalize_amplitude=not integrated_beam, method=args.on_method)
+            beam_slice_errors, aperture_slice_errors = slice_noise_errors(
+                grids, beam_valid, aperture_valid, X, Y, fit_mask, DB_FACTOR)
+            print(f"[INFO] 断面エラーバー: SNR由来の熱雑音1σ、MC {args.slice_error_trials}回（seed={seed}）。")
+
+if GENERATE_SLICES:
+    save_bidirectional_beam_slices(
+        beam_grid_raw, valid_cells, tx_arcmin, ty_arcmin,
+        np.nanmax(np.abs(E_corr)), SLICE_DIR, beam_slice_errors)
+
 if GENERATE_APERTURE_SLICES or args.slice_aperture_amp:
     save_aperture_amplitude_slices(
         x, y, aperture, D, CENTER_BLOCK_SIZE_M, OUT_DIR, DB_MIN, phase_deg_2d,
-        slice_range=APERTURE_SLICE_RANGE_M)
+        slice_range=APERTURE_SLICE_RANGE_M, errors=aperture_slice_errors)
 
 # ==========================================
 # 開口面電場分布（位相）の全スライスプロット出力
@@ -1890,7 +1996,7 @@ if GENERATE_APERTURE_SLICES or args.slice_aperture_amp:
 if GENERATE_APERTURE_SLICES:
     save_aperture_map_slices(
         x, y, aperture, phase_deg_2d, D, OUT_DIR, DB_MIN,
-        slice_range=APERTURE_SLICE_RANGE_M)
+        slice_range=APERTURE_SLICE_RANGE_M, errors=aperture_slice_errors)
     AP_SLICE_X_DIR = os.path.join(OUT_DIR, "aperture_slice", "along_X_fixed_Y")
     AP_SLICE_Y_DIR = os.path.join(OUT_DIR, "aperture_slice", "along_Y_fixed_X")
     os.makedirs(AP_SLICE_X_DIR, exist_ok=True)
@@ -1903,7 +2009,8 @@ if GENERATE_APERTURE_SLICES:
         fig, axes = plt.subplots(2, 1, figsize=(8, 7), sharex=True)
         linear = aperture_amp[index, :] if prefix == 'Y' else aperture_amp[:, index]
         draw_aperture_slice(axes, coord, linear, values, fixed_coord, "X" if prefix == "Y" else "Y",
-                            D, DB_MIN, APERTURE_SLICE_RANGE_M)
+                            D, DB_MIN, APERTURE_SLICE_RANGE_M,
+                            slice_error_cut(aperture_slice_errors, index, prefix == "Y"))
         filename = f"slice_{prefix}{index:02d}_{fixed_coord:+.2f}m.png".replace("+", "p").replace("-", "m")
         format_field_slice_figure(fig, axes, DB_MIN)
         save_figure(fig, os.path.join(output_dir, filename), dpi=150)
@@ -1939,7 +2046,8 @@ def beam_report_section(axis_name, coord, fixed_axis, amp_db, phase_deg, occupie
     def plot(axes, index):
         native_index = indices[index]
         draw_beam_slice(axes, coord, amp_db[native_index], phase_deg[native_index],
-                        occupied[native_index], axis_name)
+                        occupied[native_index], axis_name,
+                        slice_error_cut(beam_slice_errors, native_index, axis_name == "Az"))
 
     return SliceSection(f"Beam slices along {axis_name}", f"{fixed_name} offset", "arcmin",
                         fixed_axis[indices], plot)
@@ -1952,7 +2060,8 @@ def aperture_report_section(axis_name, coord, fixed_axis, amp, phase, diameter):
     def plot(axes, index):
         native_index = indices[index]
         draw_aperture_slice(axes, coord, amp[native_index], phase[native_index], fixed_axis[native_index],
-                            axis_name, diameter, DB_MIN, APERTURE_SLICE_RANGE_M)
+                            axis_name, diameter, DB_MIN, APERTURE_SLICE_RANGE_M,
+                            slice_error_cut(aperture_slice_errors, native_index, axis_name == "X"))
 
     return SliceSection(f"Aperture slices along {axis_name} (tilt corrected)", fixed_name, "m",
                         fixed_axis[indices], plot)
@@ -1964,7 +2073,7 @@ if GENERATE_SLICES or GENERATE_APERTURE_SLICES or args.slice_aperture_amp:
         reference = np.nanmax(np.abs(E_corr))
         if not np.isfinite(reference) or reference <= 0:
             reference = 1.0
-        slice_amp_db = np.clip(amplitude_to_db(np.abs(beam_grid_raw), reference), DB_MIN, 0)
+        slice_amp_db = amplitude_to_db(np.abs(beam_grid_raw), reference)
         slice_phase_deg = np.angle(beam_grid_raw, deg=True)
         slice_sections.extend([
             beam_report_section("Az", tx_arcmin, ty_arcmin, slice_amp_db, slice_phase_deg, valid_cells),
@@ -1976,6 +2085,8 @@ if GENERATE_SLICES or GENERATE_APERTURE_SLICES or args.slice_aperture_amp:
             aperture_report_section("Y", y, x, aperture_amp.T, phase_deg_2d.T, D),
         ])
     report_subtitle = f"{os.path.basename(BEAM_FILE)}  |  {D:g} m  |  {args.frequency_mhz:g} MHz"
+    if beam_slice_errors is not None or aperture_slice_errors is not None:
+        report_subtitle += "  |  Bars: SNR-derived 1 sigma (thermal noise)"
     slice_report_path = save_slice_report(os.path.join(OUT_DIR, "pdf", "slice_report.pdf"),
                                           slice_sections, report_subtitle)
     if slice_report_path is not None:
