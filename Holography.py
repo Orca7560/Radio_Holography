@@ -58,6 +58,7 @@ plt.rcParams.update({
     "axes.titlesize": 18,
 })
 from matplotlib.ticker import MultipleLocator, MaxNLocator
+from matplotlib.dates import DateFormatter
 from holography_slice_report import SliceSection, save_slice_report
 from holography_diagnostics import (direction_comparison, on_diagnostics,
                                     row_diagnostics, rms_sensitivity, tilt_diagnostics, pointing_consistency)
@@ -1180,6 +1181,7 @@ if phase_reference is not None:
 ax_phase.set_ylim(-180, 180)
 ax_phase.set_ylabel("ON-calibrated phase [deg]" if integrated_beam else "Raw phase [deg]")
 ax_phase.set_xlabel("Time")
+ax_phase.xaxis.set_major_formatter(DateFormatter("%H:%M:%S"))
 ax_phase.grid(True, alpha=0.25)
 
 fig.autofmt_xdate()
