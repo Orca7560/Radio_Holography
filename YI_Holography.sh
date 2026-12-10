@@ -112,7 +112,6 @@ usage() {
 corr_fringe.py 関連:
   --cpu N                     gico3実行時のCPUコア数
   --band-split N               8192-8704MHzをN分割して処理（512の約数）
-  --exclude-center-crossings   位相補正から中心通過点を除外（既定: 通過点も含む）
   --on-length SEC             ON判定・ON積分・Holography較正用ONのLength [s]（既定: 10）
   --rfi CHANNELS              frinZのRFIカット指定（例: 0,256）。初回・lag補正後の両方に適用
   --on-amp-min AMP            位相補正用ONの振幅下限（省略時は閾値なし）
@@ -150,6 +149,7 @@ scanning_effect.py 関連:
                                で逆だった場合に使用）
 
 Holography.py 関連:
+  --exclude-center-crossings    振幅・位相較正に停止ONのみ使用（既定: 中心通過点も含む）
   --systematics                 往復別・ON LOO・行周期性・RMS感度の診断を実行
   --compare-directions          往復別開口面再構成
   --on-loo                      ON補正のleave-one-out・方式比較

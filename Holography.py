@@ -258,7 +258,7 @@ parser.add_argument(
 )
 parser.add_argument(
     "--on-length", type=float, default=10.0, metavar="SEC",
-    help="較正用ON点の積分時間 [s]（既定: 10）。中心座標かつLengthがこの時間と一致する点をONと判定する。",
+    help="停止ON点の積分時間 [s]（既定: 10）。中心座標かつLengthがこの時間と一致する点を停止ONと判定する。",
 )
 parser.add_argument(
     "--exclude-on-time", type=parse_on_exclusion_time, action="append", default=[], metavar="EPOCH",
@@ -272,7 +272,8 @@ parser.add_argument(
 )
 parser.add_argument(
     "--exclude-center-crossings", dest="include_center_crossings", action="store_false", default=True,
-    help="位相補正から中心通過点を除外し、指定したLengthの停止ONだけを使う。既定は中心座標の通過点も含める。",
+    help="振幅・位相較正に中心通過点を使わず、中心座標かつLengthが --on-length と一致する停止ONだけを使う。"
+         "既定は中心通過点も含める。",
 )
 parser.add_argument(
     "--on-phase-linear-fit", action="store_true",
@@ -1118,10 +1119,9 @@ if not integrated_beam:
     print(f"[INFO] 較正用ON: 中心座標かつLength={args.on_length:g} s: "
           f"{np.count_nonzero(stationary_on_mask)}点、{on_amplitude_label} の停止ON候補 "
           f"{np.count_nonzero(stationary_on_mask & on_selection_mask)}点（時刻指定の除外後）")
-    if args.include_center_crossings:
-        print(f"[INFO] 中心通過点も位相補正に使用: 追加 "
-              f"{np.count_nonzero(on_selection_mask & ~stationary_on_mask)}点、"
-              f"合計 {len(on_idx)}点")
+    stationary_count = np.count_nonzero(stationary_on_mask[on_idx])
+    print(f"[INFO] 振幅・位相較正に採用: 停止ON {stationary_count}点、"
+          f"中心通過点 {len(on_idx) - stationary_count}点")
 E_corr = E.copy()
 
 # 通常解析とMCで同じON補正関数を使用する。
