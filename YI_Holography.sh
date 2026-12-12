@@ -12,11 +12,9 @@
 #   7. group_up_txt_prd.py                  beam.txt（最終）を作成
 #   8. Holography.py                        ホログラフィ解析
 #
-# --after-corr モード（1〜4は既に実行済みという前提で、5→6→7→8のみ実行）:
-#   既存の beam_search.txt / SKD / (gico3済みの)raw・stepcor を使い、
-#   lag推定 → lag補正frinZ再実行 → beam統合 → Holography のみをやり直す。
-#   ※ Holographyはgico3/frinZの生出力ではなく統合済みbeam.txtを必要とする
-#     ため、群化ステップ(旧7)もこのモードに含めている。
+# --after-corr モード（通常モードの3〜8を実行）:
+#   既存の .cor と観測設定を使い、lagなしのfrinZから暫定beamを再作成する。
+#   暫定beamでlagを推定し、lag付きfrinZ、最終beam作成、Holography解析へ進む。
 #
 # 使い方:
 #   ./YI_Holography.sh OBS_CODE [オプション]
@@ -179,12 +177,9 @@ Holography.py 関連:
                                （例: 8192_8256）。band-split時は必須。
 
 実行モード:
-  --after-corr                  1〜4（delay収束/gico3/初回frinZ/暫定beam作成）を
-                               スキップし、既存の beam_search.txt を使って
-                               5.scanning_effect → 6.corr_fringe(lag補正)
-                               → 7.beam統合 → 8.Holography だけを実行する。
-                               事前に通常モードを一度実行し、raw/stepcorと
-                               beam_search.txtが揃っている必要がある。
+  --after-corr                  既存の .cor と観測設定ファイルを使い、lagなしのfrinZから再開する。
+                               frinZ（lagなし）→ 暫定beam作成 → lag推定
+                               → frinZ（lag補正）→ 最終beam作成 → Holography。
   --dry-run                    実行はせず、各ステップのコマンドを表示するだけ
   -h, --help                    このヘルプを表示する
 EOF
@@ -390,18 +385,28 @@ BEAM_BASENAME="beam_${BEAM_ID}${OUTPUT_SUFFIX:+_${OUTPUT_SUFFIX}}"
 BEAM_SEARCH_FILE="${OBS_CODE}/${BEAM_BASENAME}_search.txt"
 BEAM_FINAL_FILE="${OBS_CODE}/${BEAM_BASENAME}.txt"
 
-if [[ "$AFTER_CORR" == "true" && ! -f "$BEAM_SEARCH_FILE" && "$DRY_RUN" != "true" ]]; then
-    if [[ -n "$BAND_SPLIT" ]]; then
-        LEGACY_SEARCH_FILE="${OBS_CODE}/beam_${SCAN_BAND}_search.txt"
-    else
-        LEGACY_SEARCH_FILE="${OBS_CODE}/beam${OUTPUT_SUFFIX:+_${OUTPUT_SUFFIX}}_search.txt"
-    fi
-    if [[ -f "$LEGACY_SEARCH_FILE" ]]; then
-        BEAM_SEARCH_FILE="$LEGACY_SEARCH_FILE"
-    else
-        echo "[ERROR] --after-corr には $BEAM_SEARCH_FILE が必要です。先に通常モードで一度実行してください。" >&2
+if [[ "$AFTER_CORR" == "true" && "$DRY_RUN" != "true" ]]; then
+    step_xml_found="false"
+    for xml_file in "$OBS_CODE"/*_KL_X_step*.xml; do
+        if [[ -f "$xml_file" && "$xml_file" != *_fringe_search* ]]; then
+            step_xml_found="true"
+            break
+        fi
+    done
+    if [[ "$step_xml_found" != "true" ]]; then
+        echo "[ERROR] --after-corr に必要なステップXMLがありません: $OBS_CODE" >&2
         exit 1
     fi
+    cor_dirs=("$OBS_CODE/step_cor")
+    if [[ -n "$BAND_SPLIT" ]]; then
+        cor_dirs=("$OBS_CODE/step_cor/$SCAN_BAND" "$OBS_CODE/step_cor/$HOLOGRAPHY_BAND")
+    fi
+    for cor_dir in "${cor_dirs[@]}"; do
+        if ! compgen -G "$cor_dir/*.cor" > /dev/null; then
+            echo "[ERROR] --after-corr に必要な .cor ファイルがありません: $cor_dir" >&2
+            exit 1
+        fi
+    done
 fi
 
 # ── 実行ヘルパー ──
@@ -440,6 +445,32 @@ group_up_common_opts+=(--scan-axis "$SCAN_AXIS")
 [[ "$MASER" == "true" ]] && group_up_common_opts+=(--maser)
 [[ "$ADD_DELAY" == "true" ]] && group_up_common_opts+=(--add-delay)
 [[ -n "$BAND_SPLIT" ]] && group_up_common_opts+=(--band-split "$BAND_SPLIT")
+
+group_beam() (
+    local output_file="$1" band="$2" grouped_file="$1" marker=""
+    local group_opts=(--input "$OBS_CODE" --prd "$PRD_FILE" "${group_up_common_opts[@]}")
+    if [[ -n "$BAND_SPLIT" ]]; then
+        grouped_file="$OBS_CODE/beam_${band}.txt"
+    else
+        group_opts+=(--output "$output_file")
+    fi
+
+    # group_up can return without writing a file (e.g. if PRD parsing fails).
+    if [[ "$AFTER_CORR" == "true" && "$DRY_RUN" != "true" ]]; then
+        marker=$(mktemp "$OBS_CODE/.beam_group_XXXXXX")
+        trap 'rm -f -- "$marker"' EXIT
+    fi
+    run python3 "$PY_GROUP_UP" "${group_opts[@]}"
+    if [[ "$DRY_RUN" != "true" ]]; then
+        if [[ ! -f "$grouped_file" || ( -n "$marker" && ! "$grouped_file" -nt "$marker" ) ]]; then
+            echo "[ERROR] 今回の群化で $grouped_file が作成されませんでした。frinZの出力とPRDを確認してください。" >&2
+            exit 1
+        fi
+    fi
+    if [[ -n "$BAND_SPLIT" ]]; then
+        run cp "$grouped_file" "$output_file"
+    fi
+)
 
 scanning_opts=()
 scanning_opts+=(--scan-axis "$SCAN_AXIS")
@@ -498,7 +529,7 @@ echo "OUTPUT_DIR   : $OUTPUT_DIR"
 echo "BEAM_SEARCH  : $BEAM_SEARCH_FILE"
 echo "BEAM_FINAL   : $BEAM_FINAL_FILE"
 [[ -n "$BAND_SPLIT" ]] && echo "BAND_SPLIT   : $BAND_SPLIT (scan-band=$SCAN_BAND, holography-band=$HOLOGRAPHY_BAND)"
-[[ "$AFTER_CORR" == "true" ]] && echo "MODE         : --after-corr（5→6→7→8のみ実行）"
+[[ "$AFTER_CORR" == "true" ]] && echo "MODE         : --after-corr（既存の .cor でlagなしのfrinZから再開）"
 
 # 選択された正逆の組をbest_lags.csvから読み取る。推定結果は丸めない。
 read_lag_pair() {
@@ -524,43 +555,31 @@ print(f"{plus:g} {minus:g}")
 PYEOF
 }
 
-if [[ "$AFTER_CORR" != "true" ]]; then
+step_index=0
+step_total=8
+if [[ "$AFTER_CORR" == "true" ]]; then
+    step_total=6
+else
     # ── 1. fringe_search.py : delay収束 ──
-    step 1/8 "fringe_search.py（delay収束）"
+    step "$((++step_index))/$step_total" "fringe_search.py（delay収束）"
     run python3 "$PY_FRINGE_SEARCH" --workdir "$OBS_CODE"
 
     # ── 2. corr_fringe.py --only-corr : gico3実行 ──
-    step 2/8 "corr_fringe.py --only-corr（gico3実行）"
+    step "$((++step_index))/$step_total" "corr_fringe.py --only-corr（gico3実行）"
     run python3 "$PY_CORR_FRINGE" "$OBS_CODE" --only-corr \
     "${corr_fringe_corr_opts[@]+"${corr_fringe_corr_opts[@]}"}"
-
-    # ── 3. corr_fringe.py --only-frinZ : frinZ実行（lag未補正） ──
-    step 3/8 "corr_fringe.py --only-frinZ（lag未補正）"
-    run python3 "$PY_CORR_FRINGE" "$OBS_CODE" --only-frinZ "${corr_fringe_common_opts[@]}"
-
-    # ── 4. group_up_txt_prd.py : beam_search.txt 作成 ──
-    step 4/8 "group_up_txt_prd.py（${BEAM_SEARCH_FILE} 作成）"
-    if [[ -n "$BAND_SPLIT" ]]; then
-        run python3 "$PY_GROUP_UP" --input "$OBS_CODE" --prd "$PRD_FILE" "${group_up_common_opts[@]}"
-        # 指定帯域だけを走査lag推定用の名前で保存する。
-        run cp "${OBS_CODE}/beam_${SCAN_BAND}.txt" "$BEAM_SEARCH_FILE"
-    else
-        run python3 "$PY_GROUP_UP" --input "$OBS_CODE" --prd "$PRD_FILE" \
-            --output "$BEAM_SEARCH_FILE" "${group_up_common_opts[@]}"
-    fi
-
-    if [[ ! -f "$BEAM_SEARCH_FILE" && "$DRY_RUN" != "true" ]]; then
-        echo "[ERROR] $BEAM_SEARCH_FILE が作成されませんでした。--scan-band の指定を確認してください。" >&2
-        exit 1
-    fi
-
-    STEP5_LABEL="5/8"; STEP6_LABEL="6/8"; STEP7_LABEL="7/8"; STEP8_LABEL="8/8"
-else
-    STEP5_LABEL="1/4"; STEP6_LABEL="2/4"; STEP7_LABEL="3/4"; STEP8_LABEL="4/4"
 fi
 
+# ── corr_fringe.py --only-frinZ : frinZ実行（lagなし） ──
+step "$((++step_index))/$step_total" "corr_fringe.py --only-frinZ（lag未補正）"
+run python3 "$PY_CORR_FRINGE" "$OBS_CODE" --only-frinZ "${corr_fringe_common_opts[@]}"
+
+# ── group_up_txt_prd.py : beam_search.txt 作成 ──
+step "$((++step_index))/$step_total" "group_up_txt_prd.py（${BEAM_SEARCH_FILE} 作成）"
+group_beam "$BEAM_SEARCH_FILE" "$SCAN_BAND"
+
 # ── scanning_effect.py : 走査lag推定 ──
-step "$STEP5_LABEL" "scanning_effect.py（走査lag推定, 探索刻み ${LAG_STEP_MS} ms）"
+step "$((++step_index))/$step_total" "scanning_effect.py（走査lag推定, 探索刻み ${LAG_STEP_MS} ms）"
 run python3 "$PY_SCANNING" "$BEAM_SEARCH_FILE" --prd "$PRD_FILE" \
     --outdir "${OBS_CODE}/scanning_result" "${scanning_opts[@]}"
 
@@ -577,28 +596,17 @@ fi
 echo "[INFO] 推定lag（${SCAN_AXIS}増加=${BEST_INCREASING_MS} ms, ${SCAN_AXIS}減少=${BEST_DECREASING_MS} ms, 符号反転=${INVERT_LAG_SIGN}）"
 
 # ── corr_fringe.py --only-frinZ : frinZ再実行（lag補正あり） ──
-step "$STEP6_LABEL" "corr_fringe.py --only-frinZ（正逆別lag補正）"
+step "$((++step_index))/$step_total" "corr_fringe.py --only-frinZ（正逆別lag補正）"
 run python3 "$PY_CORR_FRINGE" "$OBS_CODE" --only-frinZ \
     --scan-lag-increasing-ms "$BEST_INCREASING_MS" \
     --scan-lag-decreasing-ms "$BEST_DECREASING_MS" "${corr_fringe_common_opts[@]}"
 
 # ── group_up_txt_prd.py : beam.txt（最終）作成 ──
-step "$STEP7_LABEL" "group_up_txt_prd.py（${BEAM_FINAL_FILE} 作成）"
-if [[ -n "$BAND_SPLIT" ]]; then
-    run python3 "$PY_GROUP_UP" --input "$OBS_CODE" --prd "$PRD_FILE" "${group_up_common_opts[@]}"
-    run cp "${OBS_CODE}/beam_${HOLOGRAPHY_BAND}.txt" "$BEAM_FINAL_FILE"
-else
-    run python3 "$PY_GROUP_UP" --input "$OBS_CODE" --prd "$PRD_FILE" \
-        --output "$BEAM_FINAL_FILE" "${group_up_common_opts[@]}"
-fi
-
-if [[ ! -f "$BEAM_FINAL_FILE" && "$DRY_RUN" != "true" ]]; then
-    echo "[ERROR] $BEAM_FINAL_FILE が作成されませんでした。--holography-band の指定を確認してください。" >&2
-    exit 1
-fi
+step "$((++step_index))/$step_total" "group_up_txt_prd.py（${BEAM_FINAL_FILE} 作成）"
+group_beam "$BEAM_FINAL_FILE" "$HOLOGRAPHY_BAND"
 
 # ── Holography.py : ホログラフィ解析 ──
-step "$STEP8_LABEL" "Holography.py（ホログラフィ解析）"
+step "$((++step_index))/$step_total" "Holography.py（ホログラフィ解析）"
 if [[ -n "$BAND_SPLIT" ]]; then
     band_low=${HOLOGRAPHY_BAND%_*}
     band_high=${HOLOGRAPHY_BAND#*_}
