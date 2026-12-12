@@ -7,11 +7,30 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from holography_diagnostics import aperture_result, row_directions, tilt_diagnostics
+from holography_diagnostics import aperture_result, fit_zernike_astigmatism, row_directions, tilt_diagnostics
 from holography_mc import calibrate_amplitude, calibrate_phase
 
 
 class HolographyDiagnosticsTests(unittest.TestCase):
+    def test_astigmatism_with_asymmetric_mask_and_other_phase_modes(self):
+        radius = 16.0
+        X, Y = np.meshgrid(np.arange(-16, 17), np.arange(-16, 17, 2))
+        x, y = X / radius, Y / radius
+        rho_squared = x**2 + y**2
+        expected_z5 = -0.32 * np.sqrt(6) * (2 * x * y)
+        expected_z6 = 0.18 * np.sqrt(6) * (x**2 - y**2)
+        phase = 0.1 + 0.8 * x - 0.7 * y + 0.5 * (2 * rho_squared - 1) + expected_z5 + expected_z6
+        mask = (np.hypot(X, Y) >= 2) & (np.hypot(X, Y) <= 14) & (X > -3)
+        phase[1, -7] = np.nan
+        original = phase.copy()
+
+        c5, c6, components, used = fit_zernike_astigmatism(phase, X, Y, mask, radius)
+
+        np.testing.assert_allclose([c5, c6], [-0.32, 0.18], atol=1e-12)
+        np.testing.assert_allclose(components, [expected_z5, expected_z6], atol=1e-12)
+        np.testing.assert_array_equal(used, mask & np.isfinite(phase))
+        np.testing.assert_array_equal(phase, original)
+
     def test_direction_spacing_and_tilt_reference(self):
         wavelength = 3e8 / 8.448e9
         arcmin = np.pi / 10800

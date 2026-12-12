@@ -664,6 +664,70 @@ def tilt_diagnostics(folder, nominal, axes, wavelength, az_offset, el_offset, fi
     print(f"[INFO] 位相傾斜・指向ずれの推定結果: {path}")
 
 
+def fit_zernike_astigmatism(phase_rad, X, Y, fit_mask, radius_m):
+    """Fit Noll Z5/Z6 jointly with the other modes through radial order two."""
+    x, y = X / radius_m, Y / radius_m
+    rho_squared = x**2 + y**2
+    used = fit_mask & (rho_squared <= 1) & np.isfinite(phase_rad)
+    z5 = np.sqrt(6) * (2 * x * y)
+    z6 = np.sqrt(6) * (x**2 - y**2)
+    design = np.column_stack((np.ones(np.count_nonzero(used)), 2 * x[used], 2 * y[used],
+                              np.sqrt(3) * (2 * rho_squared[used] - 1), z5[used], z6[used]))
+    coefficients, _, rank, _ = np.linalg.lstsq(design, phase_rad[used], rcond=None)
+    if rank < design.shape[1]:
+        raise ValueError("非点収差を推定するための独立な開口面画素が不足しています。")
+    c5, c6 = coefficients[4:]
+    return c5, c6, (c5 * z5, c6 * z6), used
+
+
+def zernike_astigmatism_diagnostics(folder, phase_rad, X, Y, fit_mask, fit_radii_m, diameter,
+                                    wavelength, frequency_mhz, elevation_deg, beam_name):
+    """Save the fitted astigmatism without changing the aperture phase array."""
+    radius_m = diameter / 2
+    c5, c6, components, used = fit_zernike_astigmatism(phase_rad, X, Y, fit_mask, radius_m)
+    scale_mm = 1000 * wavelength / (4 * np.pi)
+    amplitude_rad = np.hypot(c5, c6)
+    angle_deg = (0.5 * np.rad2deg(np.arctan2(c5, c6))) % 180 if amplitude_rad > 0 else None
+    fit_inner_m, fit_outer_m = fit_radii_m
+    record = dict(beam_file=beam_name, elevation_deg=elevation_deg, antenna_diameter_m=diameter,
+                  frequency_mhz=frequency_mhz, fit_inner_radius_m=fit_inner_m,
+                  fit_outer_radius_m=fit_outer_m, fit_pixels=np.count_nonzero(used),
+                  z5_rad=c5, z6_rad=c6, z5_deg=np.rad2deg(c5), z6_deg=np.rad2deg(c6),
+                  z5_equivalent_mm=c5 * scale_mm, z6_equivalent_mm=c6 * scale_mm,
+                  astigmatism_disk_rms_rad=amplitude_rad,
+                  astigmatism_disk_rms_equivalent_mm=amplitude_rad * scale_mm,
+                  positive_axis_deg_from_x=angle_deg)
+    csv_path = folder / "zernike_astigmatism.csv"
+    pd.DataFrame([record]).to_csv(csv_path, index=False)
+
+    z5_mm, z6_mm = (np.where(used, component * scale_mm, np.nan) for component in components)
+    combined = z5_mm + z6_mm
+    panels = (z5_mm, z6_mm, combined)
+    limit = max(np.nanmax(np.abs(panel)) for panel in panels) or 1.0
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.8), layout="constrained")
+    titles = (f"Noll Z5 (diagonal)\n{c5 * scale_mm:+.3f} mm",
+              f"Noll Z6 (x/y)\n{c6 * scale_mm:+.3f} mm",
+              f"Z5 + Z6\nDisk RMS {amplitude_rad * scale_mm:.3f} mm")
+    for ax, panel, title in zip(axes, panels, titles):
+        image = ax.pcolormesh(X, Y, panel, shading="nearest", cmap="coolwarm", vmin=-limit, vmax=limit)
+        ax.add_patch(plt.Circle((0, 0), radius_m, fill=False, color="black", linewidth=0.8))
+        ax.set(xlim=(-radius_m, radius_m), ylim=(-radius_m, radius_m), aspect="equal",
+               xlabel="x [m]", title=title)
+    axes[0].set_ylabel("y [m]")
+    fig.colorbar(image, ax=axes, shrink=0.83, label="Surface equivalent [mm]")
+    caption = f"{diameter:g} m  •  {frequency_mhz:g} MHz  •  Fit radii {fit_inner_m:g}–{fit_outer_m:g} m"
+    if elevation_deg is not None:
+        caption += f"  •  Elevation {elevation_deg:g}°"
+    fig.suptitle(caption)
+    fig.savefig(folder / "zernike_astigmatism.png", dpi=150)
+    plt.close(fig)
+
+    print(f"[INFO] 非点収差: Z5={c5 * scale_mm:+.4f} mm、Z6={c6 * scale_mm:+.4f} mm、"
+          f"合成（開口円上のモデルRMS）={amplitude_rad * scale_mm:.4f} mm")
+    if angle_deg is not None:
+        print(f"[INFO] 非点収差の正の軸: +xから+y向きに {angle_deg:.2f}°（180°周期）")
+
+
 def pointing_consistency(folder, aperture, plane, radius, fit_mask, diameter, fit_max,
                          offset, fit_result, fit_beam):
     """Test how measured nonplanar phase changes the same Gaussian beam-center estimator."""

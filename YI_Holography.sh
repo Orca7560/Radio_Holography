@@ -150,7 +150,7 @@ scanning_effect.py 関連:
 
 Holography.py 関連:
   --exclude-center-crossings    振幅・位相較正に停止ONのみ使用（既定: 中心通過点も含む）
-  --systematics                 往復別・ON LOO・行周期性・RMS感度の診断を実行
+  --systematics                 往復別・ON LOO・行周期性・RMS感度・非点収差の診断を実行
   --compare-directions          往復別開口面再構成
   --on-loo                      ON補正のleave-one-out・方式比較
   --on-method {linear,cubic,pchip}  ON補間方式
@@ -160,6 +160,7 @@ Holography.py 関連:
   --scan-width ARCMIN           ビームマップの半幅を指定する
   --row-diagnostics             走査行残差と周期性解析
   --rms-sensitivity             鏡面RMSの評価条件感度解析
+  --zernike-astigmatism         開口面位相の非点収差（Noll Z5・Z6）を診断する
   --frequency-mhz MHZ           中心周波数（帯域分割時は帯域名から自動計算）
   --band-all                    --band-split の全サブバンドを個別解析する
   --polar                      開口面の極座標表示を追加する
@@ -281,7 +282,7 @@ while [[ $# -gt 0 ]]; do
         --slice-range)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "[ERROR] --slice-range には値が必要です。" >&2; exit 1; }
             SLICE_RANGE="$2"; shift 2 ;;
-        --systematics|--compare-directions|--on-loo|--row-diagnostics|--rms-sensitivity)
+        --systematics|--compare-directions|--on-loo|--row-diagnostics|--rms-sensitivity|--zernike-astigmatism)
             HOLOGRAPHY_PLOT_OPTS+=("$1"); shift ;;
         --on-phase-linear-fit|--center-on-peak)
             HOLOGRAPHY_ANALYSIS_OPTS+=("$1"); shift ;;
@@ -455,7 +456,7 @@ scanning_opts+=(--lag-step-ms "$LAG_STEP_MS")
 
 # スライス出力は既定で両方ON。明示指定があれば選択された断面のみ出力する。
 holography_opts=()
-holography_opts+=(--antenna "$ANTENNA")
+holography_opts+=(--antenna "$ANTENNA" --meas-elevation "$MEAS_ELEVATION")
 if [[ -n ${HOLOGRAPHY_ANALYSIS_OPTS[0]+set} ]]; then
     holography_opts+=("${HOLOGRAPHY_ANALYSIS_OPTS[@]}")
 fi

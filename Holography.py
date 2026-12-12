@@ -61,7 +61,8 @@ from matplotlib.ticker import MultipleLocator, MaxNLocator
 from matplotlib.dates import DateFormatter
 from holography_slice_report import SliceSection, save_slice_report
 from holography_diagnostics import (direction_comparison, on_diagnostics,
-                                    row_diagnostics, rms_sensitivity, tilt_diagnostics, pointing_consistency)
+                                    row_diagnostics, rms_sensitivity, tilt_diagnostics, pointing_consistency,
+                                    zernike_astigmatism_diagnostics)
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from datetime import datetime, timedelta
 from scipy.optimize import curve_fit
@@ -296,7 +297,11 @@ parser.add_argument("--mc-snr-definition", choices=("mean-amplitude", "quadratur
                     default="mean-amplitude",
                     help="SNR分母の定義。既定mean-amplitudeはfrinZの平均雑音振幅: sigma=sqrt(2/pi)*Amp/SNR。quadratureは従来のsigma=Amp/SNR。")
 
-parser.add_argument("--systematics", action="store_true", help="往復別、ON LOO、行周期性、RMS感度の全診断を実行する。")
+parser.add_argument("--systematics", action="store_true", help="往復別、ON LOO、行周期性、RMS感度、非点収差の全診断を実行する。")
+parser.add_argument("--zernike-astigmatism", action="store_true",
+                    help="開口面位相の非点収差（Noll Z5・Z6）を推定し、systematics/ に表と図を保存する。")
+parser.add_argument("--meas-elevation", type=float, metavar="DEG",
+                    help="非点収差診断に記録する観測仰角 [deg]（省略時は記録なし）。")
 parser.add_argument("--compare-directions", action="store_true", help="増加・減少方向をそれぞれ独立に開口面再構成する。")
 parser.add_argument("--on-loo", action="store_true", help="停止ONのleave-one-outと補間方式・間隔の比較を行う。")
 parser.add_argument("--on-method", choices=("linear", "cubic", "pchip"), default="linear", help="ON振幅・位相の補間法。")
@@ -317,6 +322,8 @@ if args.on_phase_linear_fit and args.on_method != "linear":
     parser.error("--on-phase-linear-fit と非線形 --on-method は同時指定できません。")
 if not np.isfinite(args.frequency_mhz) or args.frequency_mhz <= 0:
     parser.error("--frequency-mhz は有限の正の値にしてください。")
+if args.meas_elevation is not None and not 0 <= args.meas_elevation <= 90:
+    parser.error("--meas-elevation は0～90度の値にしてください。")
 
 if args.mc_trials != 0 and args.mc_trials < 2:
     parser.error("--mc-trials は0（無効）または2以上にしてください。")
@@ -2285,6 +2292,10 @@ def run_diagnostic(name, function):
         status.append(dict(diagnostic=name, status="completed", reason=""))
         print(f"[INFO] {name}: {diag_dir}")
 
+if args.systematics or args.zernike_astigmatism:
+    run_diagnostic("zernike_astigmatism", lambda: zernike_astigmatism_diagnostics(
+        diag_dir, phase_tilt_only, X, Y, fit_mask, (FIT_RADIUS_MIN, FIT_RADIUS_MAX),
+        D, wavelength, args.frequency_mhz, args.meas_elevation, Path(BEAM_FILE).name))
 if args.systematics or args.compare_directions:
     def compare_direction():
         if integrated_beam:
