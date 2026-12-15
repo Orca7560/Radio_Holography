@@ -664,8 +664,8 @@ def tilt_diagnostics(folder, nominal, axes, wavelength, az_offset, el_offset, fi
     print(f"[INFO] 位相傾斜・指向ずれの推定結果: {path}")
 
 
-def fit_zernike_astigmatism(phase_rad, X, Y, fit_mask, radius_m):
-    """Fit Noll Z5/Z6 jointly with the other modes through radial order two."""
+def _fit_aperture_quadratic(phase_rad, X, Y, fit_mask, radius_m):
+    """Fit all six Noll modes through radial order two on the same pixels."""
     x, y = X / radius_m, Y / radius_m
     rho_squared = x**2 + y**2
     used = fit_mask & (rho_squared <= 1) & np.isfinite(phase_rad)
@@ -676,16 +676,52 @@ def fit_zernike_astigmatism(phase_rad, X, Y, fit_mask, radius_m):
     coefficients, _, rank, _ = np.linalg.lstsq(design, phase_rad[used], rcond=None)
     if rank < design.shape[1]:
         raise ValueError("非点収差を推定するための独立な開口面画素が不足しています。")
+    return coefficients, (z5, z6), used
+
+
+def fit_zernike_astigmatism(phase_rad, X, Y, fit_mask, radius_m):
+    """Fit Noll Z5/Z6 jointly with the other modes through radial order two."""
+    coefficients, (z5, z6), used = _fit_aperture_quadratic(phase_rad, X, Y, fit_mask, radius_m)
     c5, c6 = coefficients[4:]
     return c5, c6, (c5 * z5, c6 * z6), used
 
 
+def _plot_y_squared(path, X, Y, radius_m, x2_mm, y2_mm, caption):
+    inside = np.hypot(X, Y) <= radius_m
+    y2_surface = np.where(inside, y2_mm * (Y / radius_m)**2, np.nan)
+    limit = abs(y2_mm) or 1.0
+    fig, (map_ax, cut_ax) = plt.subplots(1, 2, figsize=(11, 5.3), layout="constrained")
+    image = map_ax.pcolormesh(X, Y, y2_surface, shading="nearest", cmap="coolwarm",
+                             vmin=-limit, vmax=limit)
+    map_ax.add_patch(plt.Circle((0, 0), radius_m, fill=False, color="black", linewidth=0.8))
+    map_ax.set(xlim=(-radius_m, radius_m), ylim=(-radius_m, radius_m), aspect="equal",
+               xlabel="x [m]", ylabel="y [m]", title=f"$y^2$ component\nRim − center: {y2_mm:+.3f} mm")
+    fig.colorbar(image, ax=map_ax, shrink=0.83, label="Surface equivalent [mm]")
+
+    offset = np.linspace(-radius_m, radius_m, 201)
+    squared = (offset / radius_m)**2
+    cut_ax.plot(offset, y2_mm * squared, color="tab:orange", label="Along y (x = 0)")
+    cut_ax.plot(offset, x2_mm * squared, color="tab:blue", linestyle="--", label="Along x (y = 0)")
+    cut_ax.set(xlim=(-radius_m, radius_m), xlabel="Offset [m]",
+               ylabel="Change from center [mm]", title="Central cuts of quadratic fit")
+    cut_ax.grid(alpha=0.25)
+    cut_ax.legend()
+    fig.suptitle(caption)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def zernike_astigmatism_diagnostics(folder, phase_rad, X, Y, fit_mask, fit_radii_m, diameter,
                                     wavelength, frequency_mhz, elevation_deg, beam_name):
-    """Save the fitted astigmatism without changing the aperture phase array."""
+    """Report fitted astigmatism and directional curvature without changing the phase."""
     radius_m = diameter / 2
-    c5, c6, components, used = fit_zernike_astigmatism(phase_rad, X, Y, fit_mask, radius_m)
+    coefficients, (z5, z6), used = _fit_aperture_quadratic(phase_rad, X, Y, fit_mask, radius_m)
+    c4, c5, c6 = coefficients[3:]
+    # The normalized quadratic terms give the fitted change from center to rim.
+    x2_rad = 2 * np.sqrt(3) * c4 + np.sqrt(6) * c6
+    y2_rad = 2 * np.sqrt(3) * c4 - np.sqrt(6) * c6
     scale_mm = 1000 * wavelength / (4 * np.pi)
+    x2_mm, y2_mm = x2_rad * scale_mm, y2_rad * scale_mm
     amplitude_rad = np.hypot(c5, c6)
     angle_deg = (0.5 * np.rad2deg(np.arctan2(c5, c6))) % 180 if amplitude_rad > 0 else None
     fit_inner_m, fit_outer_m = fit_radii_m
@@ -696,11 +732,15 @@ def zernike_astigmatism_diagnostics(folder, phase_rad, X, Y, fit_mask, fit_radii
                   z5_equivalent_mm=c5 * scale_mm, z6_equivalent_mm=c6 * scale_mm,
                   astigmatism_disk_rms_rad=amplitude_rad,
                   astigmatism_disk_rms_equivalent_mm=amplitude_rad * scale_mm,
-                  positive_axis_deg_from_x=angle_deg)
+                  positive_axis_deg_from_x=angle_deg,
+                  z4_rad=c4, z4_deg=np.rad2deg(c4), z4_equivalent_mm=c4 * scale_mm,
+                  x2_rim_minus_center_rad=x2_rad, x2_rim_minus_center_mm=x2_mm,
+                  y2_rim_minus_center_rad=y2_rad, y2_rim_minus_center_mm=y2_mm)
     csv_path = folder / "zernike_astigmatism.csv"
     pd.DataFrame([record]).to_csv(csv_path, index=False)
 
-    z5_mm, z6_mm = (np.where(used, component * scale_mm, np.nan) for component in components)
+    z5_mm = np.where(used, c5 * z5 * scale_mm, np.nan)
+    z6_mm = np.where(used, c6 * z6 * scale_mm, np.nan)
     combined = z5_mm + z6_mm
     panels = (z5_mm, z6_mm, combined)
     limit = max(np.nanmax(np.abs(panel)) for panel in panels) or 1.0
@@ -722,10 +762,13 @@ def zernike_astigmatism_diagnostics(folder, phase_rad, X, Y, fit_mask, fit_radii
     fig.savefig(folder / "zernike_astigmatism.png", dpi=150)
     plt.close(fig)
 
+    _plot_y_squared(folder / "zernike_y_squared.png", X, Y, radius_m, x2_mm, y2_mm, caption)
+
     print(f"[INFO] 非点収差: Z5={c5 * scale_mm:+.4f} mm、Z6={c6 * scale_mm:+.4f} mm、"
           f"合成（開口円上のモデルRMS）={amplitude_rad * scale_mm:.4f} mm")
     if angle_deg is not None:
         print(f"[INFO] 非点収差の正の軸: +xから+y向きに {angle_deg:.2f}°（180°周期）")
+    print(f"[INFO] 二次変形（中心から開口縁への換算差）: x²={x2_mm:+.4f} mm、y²={y2_mm:+.4f} mm")
 
 
 def pointing_consistency(folder, aperture, plane, radius, fit_mask, diameter, fit_max,
