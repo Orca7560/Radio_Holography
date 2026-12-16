@@ -664,19 +664,29 @@ def tilt_diagnostics(folder, nominal, axes, wavelength, az_offset, el_offset, fi
     print(f"[INFO] 位相傾斜・指向ずれの推定結果: {path}")
 
 
-def _fit_aperture_quadratic(phase_rad, X, Y, fit_mask, radius_m):
-    """Fit all six Noll modes through radial order two on the same pixels."""
+def _noll_basis(X, Y, radius_m):
+    """Noll Z1 through Z6, normalized on the unit disk."""
     x, y = X / radius_m, Y / radius_m
     rho_squared = x**2 + y**2
-    used = fit_mask & (rho_squared <= 1) & np.isfinite(phase_rad)
     z5 = np.sqrt(6) * (2 * x * y)
     z6 = np.sqrt(6) * (x**2 - y**2)
-    design = np.column_stack((np.ones(np.count_nonzero(used)), 2 * x[used], 2 * y[used],
-                              np.sqrt(3) * (2 * rho_squared[used] - 1), z5[used], z6[used]))
-    coefficients, _, rank, _ = np.linalg.lstsq(design, phase_rad[used], rcond=None)
+    return np.stack((np.ones_like(x), 2 * x, 2 * y,
+                     np.sqrt(3) * (2 * rho_squared - 1), z5, z6), axis=-1)
+
+
+def _fit_modes(design, phase):
+    coefficients, _, rank, _ = np.linalg.lstsq(design, phase, rcond=None)
     if rank < design.shape[1]:
         raise ValueError("非点収差を推定するための独立な開口面画素が不足しています。")
-    return coefficients, (z5, z6), used
+    return coefficients
+
+
+def _fit_aperture_quadratic(phase_rad, X, Y, fit_mask, radius_m):
+    """Fit all six Noll modes through radial order two on the same pixels."""
+    basis = _noll_basis(X, Y, radius_m)
+    used = fit_mask & (np.hypot(X, Y) <= radius_m) & np.isfinite(phase_rad)
+    coefficients = _fit_modes(basis[used], phase_rad[used])
+    return coefficients, (basis[..., 4], basis[..., 5]), used
 
 
 def fit_zernike_astigmatism(phase_rad, X, Y, fit_mask, radius_m):
@@ -771,6 +781,178 @@ def zernike_astigmatism_diagnostics(folder, phase_rad, X, Y, fit_mask, fit_radii
     print(f"[INFO] 二次変形（中心から開口縁への換算差）: x²={x2_mm:+.4f} mm、y²={y2_mm:+.4f} mm")
 
 
+def _fit_raw_phase(aperture, basis, used):
+    """Fit equal-weight phase residuals modulo 2 pi, retaining the pointing tilt."""
+    # Adjacent phase differences initialize the fit even for a large phase ramp.
+    gradients, differences = [], []
+    for left, right in ((np.s_[:-1, :], np.s_[1:, :]), (np.s_[:, :-1], np.s_[:, 1:])):
+        adjacent = used[left] & used[right]
+        gradients.append((basis[right][adjacent] - basis[left][adjacent])[:, 1:])
+        differences.append(np.angle(aperture[right][adjacent] * aperture[left][adjacent].conj()))
+    design = basis[used]
+    field = aperture[used]
+    slopes = _fit_modes(np.vstack(gradients), np.concatenate(differences))
+    piston = np.angle(np.mean(np.exp(1j * (np.angle(field) - design[:, 1:] @ slopes))))
+    coefficients = np.r_[piston, slopes]
+    for _ in range(20):
+        residual = np.angle(field * np.exp(-1j * (design @ coefficients)))
+        change = _fit_modes(design, residual)
+        coefficients += change
+        if np.max(np.abs(change)) < 1e-10:
+            coefficients[0] = np.angle(np.exp(1j * coefficients[0]))
+            return coefficients
+    raise ValueError("生の開口面位相のゼルニケフィットが収束しませんでした。")
+
+
+def _beam_from_aperture(field):
+    return np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(field)))
+
+
+def _beam_errors(reference, model, cells):
+    """Relative L2 errors and reference-power-weighted circular phase RMS."""
+    ref, pred = reference[cells], model[cells]
+    norm = np.linalg.norm(ref)
+    errors = dict(complex_nrmse=np.nan, amplitude_nrmse=np.nan, phase_wrms_deg=np.nan)
+    if norm > 0:
+        errors["complex_nrmse"] = np.linalg.norm(pred - ref) / norm
+        errors["amplitude_nrmse"] = np.linalg.norm(np.abs(pred) - np.abs(ref)) / norm
+        valid = (np.abs(pred) > 0) & (np.abs(ref) > 0)
+        if valid.any():
+            delta = np.angle(pred[valid] * ref[valid].conj(), deg=True)
+            errors["phase_wrms_deg"] = np.sqrt(np.average(delta**2, weights=np.abs(ref[valid])**2))
+    return errors
+
+
+@plt.rc_context({"font.size": 12, "axes.labelsize": 12, "axes.titlesize": 14,
+                 "xtick.labelsize": 11, "ytick.labelsize": 11, "figure.titlesize": 15})
+def _plot_zernike_beams(path, observed, models, valid, axes, center, nulls, caption):
+    az, el = axes
+    az0, el0 = center
+    ix, iy = np.argmin(abs(az - az0)), np.argmin(abs(el - el0))
+    scale = np.max(abs(observed[valid]))
+    limit = 1.55 * nulls[1]
+    labels = ("Measured", "Z1–4", "Z1–6", "Disk (measured phase)")
+    colors = ("#222222", "#c95712", "#0069b3", "#228468")
+    fields = [observed, *models.values()]
+
+    def db(values):
+        return 20 * np.log10(np.maximum(abs(values) / scale, 1e-6))
+
+    fig, panels = plt.subplots(3, 4, figsize=(17, 12), layout="constrained")
+    for col, (field, label) in enumerate(zip(fields, labels)):
+        for row in (0, 1):
+            ax = panels[row, col]
+            if row == 0:
+                data, title = db(field), label
+            elif col == 0:
+                data, title = np.angle(field, deg=True), "Measured phase [deg]"
+            else:
+                data = db(field - observed)
+                title = f"|{label if col < 3 else 'Disk'} − measured|"
+            phase_map = row == 1 and col == 0
+            image = ax.pcolormesh(az, el, np.where(valid, data, np.nan), shading="nearest",
+                                  cmap="twilight" if phase_map else "magma",
+                                  vmin=-180 if phase_map else -45, vmax=180 if phase_map else 0)
+            if phase_map:
+                fig.colorbar(image, ax=ax, shrink=0.75, ticks=[-180, 0, 180])
+            elif row == 0 and col == 3:
+                fig.colorbar(image, ax=panels[:2, :], shrink=0.8, label="Amplitude / measured peak [dB]")
+            for radius in nulls:
+                ax.add_patch(plt.Circle(center, radius, fill=False, ls=":", lw=1, color="white"))
+            ax.set(aspect="equal", xlim=(az0-limit, az0+limit), ylim=(el0-limit, el0+limit),
+                   xlabel="Az [arcmin]", title=title)
+            if col == 0:
+                ax.set_ylabel("El [arcmin]")
+
+    cuts = (("Az", az, np.s_[iy, :], az0, f"El = {el[iy]:+.2f}′"),
+            ("El", el, np.s_[:, ix], el0, f"Az = {az[ix]:+.2f}′"))
+    for direction, (angle, coord, cut, origin, fixed) in enumerate(cuts):
+        amp_ax, phase_ax = panels[2, direction], panels[2, direction + 2]
+        for col, (field, label, color) in enumerate(zip(fields, labels, colors)):
+            values = np.where(valid[cut], field[cut], np.nan)
+            style = dict(color=color, label=label, lw=1.7, ls=("-", "--", "-", ":")[col])
+            amp_ax.plot(coord, db(values), marker="." if col == 0 else None, **style)
+            phase_ax.plot(coord, np.angle(values, deg=True), marker=("o", "^", "s", "x")[col],
+                          ms=4, color=color, ls="none", label=label)
+        for ax in (amp_ax, phase_ax):
+            ax.set(xlim=(origin-limit, origin+limit), xlabel=f"{angle} [arcmin]", title=fixed)
+            ax.grid(alpha=0.2)
+        amp_ax.set(ylim=(-45, 3), ylabel="Amplitude [dB]")
+        phase_ax.set(ylim=(-185, 185), ylabel="Phase [deg]")
+    fig.legend(*panels[2, 0].get_legend_handles_labels(), loc="lower center",
+               bbox_to_anchor=(0.5, -0.04), ncol=4, fontsize=12, frameon=False)
+    fig.suptitle(caption)
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def zernike_beam_diagnostics(folder, aperture, X, Y, fit_mask, diameter, wavelength,
+                             observed, valid, axes, fit_result, beam_name, elevation_deg):
+    """Forward model the beam with fixed illumination and one joint raw-phase fit."""
+    radius_m = diameter / 2
+    disk = np.hypot(X, Y) < radius_m
+    basis = _noll_basis(X, Y, radius_m)
+    used = fit_mask & disk & np.isfinite(aperture) & (abs(aperture) > 0)
+    coefficients = _fit_raw_phase(aperture, basis, used)
+    valid = valid & np.isfinite(observed)
+    if not valid.any() or np.max(abs(observed[valid])) == 0:
+        raise ValueError("比較可能なビーム測定点がありません。")
+    az, el = axes
+    if fit_result is None:
+        iy, ix = np.unravel_index(np.argmax(np.where(valid, abs(observed), -1)), observed.shape)
+        center = (az[ix], el[iy])
+    else:
+        center = tuple(fit_result["parameters"][1:3])
+
+    amplitude = np.where(disk, abs(aperture), 0)
+    phase4 = basis[..., :4] @ coefficients[:4]
+    phase6 = basis @ coefficients
+    fields = {
+        "z1_4": amplitude * np.exp(1j * phase4),
+        "z1_6": amplitude * np.exp(1j * phase6),
+        "disk": np.where(disk, aperture, 0),
+    }
+    models = {name: _beam_from_aperture(field) for name, field in fields.items()}
+    np.savez_compressed(folder / "zernike_beam_fields.npz", x_m=X[0], y_m=Y[:, 0],
+                        az_arcmin=az, el_arcmin=el, fit_mask=used, valid_cells=valid,
+                        observed_beam=observed, raw_aperture=aperture,
+                        **{"aperture_" + key: value for key, value in fields.items()},
+                        **{"beam_" + key: value for key, value in models.items()})
+    # The first two nulls of a uniformly illuminated disk define fixed comparison bands.
+    nulls = np.array([1.22, 2.23]) * wavelength / diameter / ARCMIN
+    separation = np.hypot(az[None, :] - center[0], el[:, None] - center[1])
+    regions = {"main": valid & (separation < nulls[0]),
+               "first_sidelobe": valid & (separation >= nulls[0]) & (separation < nulls[1]),
+               "all": valid}
+    metadata = dict(beam_file=beam_name, elevation_deg=elevation_deg, diameter_m=diameter,
+                    wavelength_m=wavelength, fit_pixels=int(used.sum()),
+                    center_az_arcmin=center[0], center_el_arcmin=center[1],
+                    first_null_arcmin=nulls[0], second_null_arcmin=nulls[1])
+    modes = pd.DataFrame(dict(noll=np.arange(1, 7), phase_rad=coefficients,
+                              equivalent_mm=coefficients * 1000 * wavelength / (4 * np.pi)))
+    modes.assign(**metadata).to_csv(folder / "zernike_beam_coefficients.csv", index=False)
+    rows = []
+    for region, cells in regions.items():
+        for name, model in models.items():
+            record = dict(**metadata, region=region, cells=int(cells.sum()), model=name)
+            rows.append(dict(**record, reference="measured", **_beam_errors(observed, model, cells)))
+            if name != "disk":
+                rows.append(dict(**record, reference="disk", **_beam_errors(models["disk"], model, cells)))
+    table = pd.DataFrame(rows)
+    table.to_csv(folder / "zernike_beam_comparison.csv", index=False)
+    caption = f"{beam_name}   •   {diameter:g} m   •   Raw phase fit   •   Rings at 1.22 and 2.23 λ/D"
+    if elevation_deg is not None:
+        caption += f"   •   Elevation {elevation_deg:g}°"
+    _plot_zernike_beams(folder / "zernike_beam_comparison.png", observed, models, valid,
+                        axes, center, nulls, caption)
+    print("[INFO] 生の開口面位相 [rad]: " + ", ".join(
+        f"Z{i}={value:+.6f}" for i, value in enumerate(coefficients, 1)))
+    for region in regions:
+        subset = table[(table.reference == "measured") & (table.region == region)]
+        print(f"[INFO] {region} 複素ビーム相対誤差: " + ", ".join(
+            f"{row.model}={row.complex_nrmse:.2%}" for row in subset.itertuples()))
+
+
 def pointing_consistency(folder, aperture, plane, radius, fit_mask, diameter, fit_max,
                          offset, fit_result, fit_beam):
     """Test how measured nonplanar phase changes the same Gaussian beam-center estimator."""
@@ -795,7 +977,7 @@ def pointing_consistency(folder, aperture, plane, radius, fit_mask, diameter, fi
 
     record("original", fit_result)
     for name, field in cases:
-        beam = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(field)))
+        beam = _beam_from_aperture(field)
         try:
             result = fit_beam(np.abs(beam))
         except (ValueError, RuntimeError) as exc:
