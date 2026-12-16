@@ -62,7 +62,7 @@ from matplotlib.dates import DateFormatter
 from holography_slice_report import SliceSection, save_slice_report
 from holography_diagnostics import (direction_comparison, on_diagnostics,
                                     row_diagnostics, rms_sensitivity, tilt_diagnostics, pointing_consistency,
-                                    zernike_astigmatism_diagnostics)
+                                    zernike_astigmatism_diagnostics, zernike_beam_diagnostics)
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from datetime import datetime, timedelta
 from scipy.optimize import curve_fit
@@ -297,9 +297,9 @@ parser.add_argument("--mc-snr-definition", choices=("mean-amplitude", "quadratur
                     default="mean-amplitude",
                     help="SNR分母の定義。既定mean-amplitudeはfrinZの平均雑音振幅: sigma=sqrt(2/pi)*Amp/SNR。quadratureは従来のsigma=Amp/SNR。")
 
-parser.add_argument("--systematics", action="store_true", help="往復別、ON LOO、行周期性、RMS感度、非点収差の全診断を実行する。")
+parser.add_argument("--systematics", action="store_true", help="往復別、ON LOO、行周期性、RMS感度、非点収差、ビーム再現の全診断を実行する。")
 parser.add_argument("--zernike-astigmatism", action="store_true",
-                    help="開口面位相の非点収差（Noll Z5・Z6）を推定し、systematics/ に表と図を保存する。")
+                    help="非点収差（Noll Z5・Z6）を推定し、生の開口面位相からZ1–4とZ1–6で再現したビームを比較する。出力先はsystematics/。")
 parser.add_argument("--meas-elevation", type=float, metavar="DEG",
                     help="非点収差診断に記録する観測仰角 [deg]（省略時は記録なし）。")
 parser.add_argument("--compare-directions", action="store_true", help="増加・減少方向をそれぞれ独立に開口面再構成する。")
@@ -2296,6 +2296,9 @@ if args.systematics or args.zernike_astigmatism:
     run_diagnostic("zernike_astigmatism", lambda: zernike_astigmatism_diagnostics(
         diag_dir, phase_tilt_only, X, Y, fit_mask, (FIT_RADIUS_MIN, FIT_RADIUS_MAX),
         D, wavelength, args.frequency_mhz, args.meas_elevation, Path(BEAM_FILE).name))
+    run_diagnostic("zernike_beam", lambda: zernike_beam_diagnostics(
+        diag_dir, aperture, X, Y, fit_mask, D, wavelength, beam_grid_raw, valid_cells,
+        axes_angles, fit_result, Path(BEAM_FILE).name, args.meas_elevation))
 if args.systematics or args.compare_directions:
     def compare_direction():
         if integrated_beam:
