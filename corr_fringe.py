@@ -15,6 +15,8 @@ import sys
 import glob
 import subprocess
 import os
+import tempfile
+from contextlib import contextmanager
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 import re
@@ -47,6 +49,9 @@ def run_external_command(command_list, capture=False):
         print(f"[ERROR] コマンドが見つかりません: {command_list[0]}。")
         sys.exit(1)
     except subprocess.CalledProcessError as e:
+        if command_list[0] == "frinZ":
+            detail = (e.stderr or e.stdout or "").strip()
+            raise ValueError(f"frinZ 終了コード {e.returncode}: {' '.join(command_list)}\n{detail}") from e
         print(f"[ERROR] コマンドの実行に失敗 (終了コード: {e.returncode}): {' '.join(command_list)}")
         if capture:
             return (e.stdout or "") + (e.stderr or "")
@@ -453,6 +458,80 @@ def make_offset_tasks(offset_scan_time, offset_step_time=None, scan_half=False):
     return tasks
 
 
+def frinz_batches(tasks, scan_half):
+    """Group contiguous equal-length integrations and retain their row indices."""
+    batches = []
+    # Overlapping windows can form interleaved loops. For example, 500 ms
+    # integrations every 125 ms form four sequences with a 500 ms stride.
+    next_window = {}
+    for index, task in enumerate(tasks):
+        start = round(task["skip"])
+        length = round(task["length"])
+        if length < 1:
+            raise ValueError(f"frinZの積分長が1サンプル未満です (skip={start})。")
+        if scan_half and index in (0, len(tasks) - 1):
+            batches.append([index])
+            continue
+        batch = next_window.pop((start, length), None)
+        if batch is None:
+            batch = []
+            batches.append(batch)
+        batch.append(index)
+        next_window[start + length, length] = batch
+    return batches
+
+
+def run_integrations(cor_file, tasks, processor, use_freq, quick, rfi, scan_half):
+    """Run each frinZ loop once and restore the planned integration order."""
+    if processor == "frinZ":
+        batches = frinz_batches(tasks, scan_half)
+    else:
+        batches = [[i] for i in range(len(tasks))]
+    results = [None] * len(tasks)
+    for batch in batches:
+        first = tasks[batch[0]]
+        length = round(first["length"])
+        start = round(first["skip"])
+        command = [processor, "--in", cor_file, "--length", str(length)]
+        if start or processor == "fringe":
+            command.extend(["--skip", str(start)])
+        if len(batch) > 1:
+            command.extend(["--loop", str(len(batch))])
+        if rfi is not None:
+            command.extend(["--rfi", rfi])
+        if use_freq:
+            command.append("--freq")
+        if quick:
+            command.append("--quick")
+        print(command)
+        stdout = run_external_command(command, capture=True)
+        if processor == "fringe":
+            results[batch[0]] = parse_fringe_output(stdout, use_freq, processor)
+            continue
+
+        rows = []
+        for line in stdout.splitlines():
+            row = parse_fringe_output(line, use_freq, processor)
+            if row is not None:
+                rows.append(row)
+        if len(rows) != len(batch):
+            raise ValueError(f"{cor_file}: frinZの結果行数が一致しません "
+                             f"(skip={start}, length={length}, 期待={len(batch)}, 実際={len(rows)})。")
+        for index, row in zip(batch, rows):
+            results[index] = row
+    return results
+
+
+@contextmanager
+def fringe_result_file(path):
+    """Publish a complete XML result only after all loops have succeeded."""
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as directory:
+        temporary = os.path.join(directory, os.path.basename(path))
+        with open(temporary, "w") as stream:
+            yield stream
+        os.replace(temporary, path)
+
+
 def run_fringe_steps(step_xml_files, processor="fringe", use_freq_format=False,
                      add_quick_opt=False, bandscythe_only=False, scan_half=False,
                      scan_lag_ms=0.0, band=None,
@@ -515,13 +594,15 @@ def run_fringe_steps(step_xml_files, processor="fringe", use_freq_format=False,
     os.makedirs(output_dir, exist_ok=True)
 
     def write_log_line(f_obj, fringe_data, use_freq):
+        # Five decimal places in MJD quantize adjacent rows to 0.864 s.
+        mjd_digits = 10 if processor == "frinZ" else 5
         if use_freq:
             line = (
                 f" {fringe_data['epoch']:<21} {fringe_data['label']:>6} {fringe_data['source']:>6} "
                 f"{fringe_data['length']:>9.6f} {fringe_data['amp']:>12.6f} {fringe_data['snr']:>8.1f} "
                 f"{fringe_data['phase']:>12.3f} {fringe_data['frequency']:>+12.7f} {fringe_data['noise_level']:>10.6f} "
                 f"{fringe_data['res_rate']:>+10.6f} {fringe_data['x_az']:>7.3f} {fringe_data['x_el']:>7.3f} {fringe_data['x_h']:>7.3f} "
-                f"{fringe_data['y_az']:>8.3f} {fringe_data['y_el']:>7.3f} {fringe_data['y_h']:>7.3f}  {fringe_data['mjd']:>11.5f}   "
+                f"{fringe_data['y_az']:>8.3f} {fringe_data['y_el']:>7.3f} {fringe_data['y_h']:>7.3f}  {fringe_data['mjd']:>11.{mjd_digits}f}   "
                 f"{fringe_data['rfi']:>1}              {fringe_data['bp']} {fringe_data['acf']}\n"
             )
             f_obj.write(line)
@@ -536,7 +617,7 @@ def run_fringe_steps(step_xml_files, processor="fringe", use_freq_format=False,
                 f"{fringe_data['phase']:>+8.3f} {noise_level*100:>13.6f} {fringe_data['res_delay']:>15.2f} "
                 f"{fringe_data['res_rate']:>13.6f} {fringe_data['x_az']:>10.3f} {fringe_data['x_el']:>7.3f} "
                 f"{fringe_data['x_h']:>8.3f} {fringe_data['y_az']:>10.3f} {fringe_data['y_el']:>7.3f} "
-                f"{fringe_data['y_h']:>8.3f} {mjd:>12.5f}\n"
+                f"{fringe_data['y_h']:>8.3f} {mjd:>12.{mjd_digits}f}\n"
             )
             f_obj.write(line)
 
@@ -553,7 +634,7 @@ def run_fringe_steps(step_xml_files, processor="fringe", use_freq_format=False,
             base_name = os.path.splitext(os.path.basename(xml_file))[0]
             output_txt_file = os.path.join(output_dir, f"{base_name}_fringe_output.txt")
             
-            with open(output_txt_file, 'w') as f:
+            with fringe_result_file(output_txt_file) as f:
                 if use_freq_format:
                     header = (
                         f"#*******************************************************************************************************************************************************************************************************************\n"
@@ -619,62 +700,27 @@ def run_fringe_steps(step_xml_files, processor="fringe", use_freq_format=False,
                         else:
                             print(f"  [INFO] {scan_axis.title()}方向 {direction:+d} のラグは0 msです。")
 
-                    for task in tasks:
-                        float_length = float(task['length'])
-                        float_skip = float(task['skip'])
-                        
-                        int_length = int(round(float_length))
-                        int_skip = int(round(float_skip))
-                        
-                        if processor == "fringe":
-                            command = ["fringe", "--in", cor_file]
-                        else:
-                            command = ["frinZ", "--in", cor_file]
-                            if rfi is not None:
-                                command.extend(["--rfi", rfi])
-                            
-                        command.extend(["--length", str(int_length), "--skip", str(int_skip)])
-                        
-                        if use_freq_format:
-                            command.append("--freq")
-                            
-                        if add_quick_opt:
-                            command.append("--quick")
-                            
-                        print(command)
-                        
-                        output_str = run_external_command(command, capture=True)
-                        
-                        # parserにprocessorの情報を引き継ぐ
-                        fringe_data = parse_fringe_output(output_str, use_freq=use_freq_format, processor=processor)
-
-                        if fringe_data:
-                            if processor == "frinZ":
-                                # Preserve the coordinate window; report actual integration time.
-                                nominal_skip = task.get('nominal_skip', float_skip)
-                                nominal_length = task.get('nominal_length', float_length)
-                                coordinate_epoch = scan_start_datetime + timedelta(seconds=nominal_skip / output)
-                                # Keep the nominal coordinate window independently of actual data time.
-                                if apply_lags or task.get('centered_raster'):
-                                    mode = '|centered-raster' if task.get('centered_raster') else ''
-                                    f.write(f"# COORDINATE_WINDOW {coordinate_epoch.strftime('%Y/%j %H:%M:%S.%f')}|{nominal_length / output:.6f}{mode}\n")
-                                output_time = scan_start_datetime + timedelta(seconds=int_skip / output)
-                                fringe_data['length'] = int_length / output
-                                # YYYY/DDD HH:MM:SS.ss 形式に整形
-                                exact_epoch_str = output_time.strftime('%Y/%j %H:%M:%S.%f')
-                                fringe_data['epoch'] = exact_epoch_str
-                                
-                                # 小数秒を加味してMJDも正確に再計算
-                                epoch_for_astropy = exact_epoch_str.replace(" ", ":", 1).replace("/", ":", 1)
-                                try:
-                                    fringe_data['mjd'] = Time(epoch_for_astropy, format='yday', scale='utc').mjd
-                                except:
-                                    pass
-
-                            write_log_line(f, fringe_data, use_freq_format)
-                        else:
+                    results = run_integrations(cor_file, tasks, processor, use_freq_format,
+                                               add_quick_opt, rfi, scan_half and is_offset)
+                    for task, fringe_data in zip(tasks, results):
+                        if fringe_data is None:
                             print(f"  [WARN] {cor_file} (skip={task['skip']}) の結果を解析できませんでした。")
-                        
+                            continue
+                        if processor == "frinZ":
+                            if apply_lags or task.get('centered_raster'):
+                                nominal_skip = task.get('nominal_skip', task['skip'])
+                                nominal_length = task.get('nominal_length', task['length'])
+                                coordinate_epoch = scan_start_datetime + timedelta(seconds=nominal_skip / output)
+                                mode = '|centered-raster' if task.get('centered_raster') else ''
+                                f.write(f"# COORDINATE_WINDOW {coordinate_epoch:%Y/%j %H:%M:%S.%f}|{nominal_length / output:.6f}{mode}\n")
+                            # frinZ truncates sub-seconds. The skip for each row is
+                            # the loop start plus the samples already integrated.
+                            output_time = scan_start_datetime + timedelta(seconds=round(task['skip']) / output)
+                            fringe_data['length'] = round(task['length']) / output
+                            fringe_data['epoch'] = output_time.strftime('%Y/%j %H:%M:%S.%f')
+                            if use_freq_format:
+                                fringe_data['mjd'] = Time(output_time, scale='utc').mjd
+                        write_log_line(f, fringe_data, use_freq_format)
             print(f"  [SUCCESS] 結果を {output_txt_file} に保存しました。\n")
         except (ET.ParseError, AttributeError, ValueError) as e:
             raise ValueError(f"XML処理中にエラー: {xml_file} ({e})") from e
@@ -708,8 +754,8 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--only-corr", action="store_true", help="gico3の処理のみ実行します。")
     group.add_argument("--only-fringe", action="store_true", help="gico3の処理とfringe処理を実行します。")
-    group.add_argument("--only-frinZ", action="store_true", help="gico3の処理とfrinZ.py処理を実行します。")
-    group.add_argument("--only-frinZ-freq", action="store_true", help="gico3の処理とfrinZ.py(--freq)処理を実行します。")
+    group.add_argument("--only-frinZ", action="store_true", help="frinZを実行し、連続する同じ積分長の区間を--loopでまとめます。")
+    group.add_argument("--only-frinZ-freq", action="store_true", help="frinZ --freqを実行し、連続する同じ積分長の区間を--loopでまとめます。")
     group.add_argument("--only-fringe-freq", action="store_true", help="gico3の処理とfringe(--quick, --freq)処理を実行します。bandscythe.corのみ対象。")
     
     parser.add_argument("--band-split", type=int, metavar="DIVISIONS",
