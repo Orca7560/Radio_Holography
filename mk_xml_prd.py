@@ -3,6 +3,7 @@ import argparse
 import math
 import re
 from bisect import bisect_right
+from itertools import count
 import numpy as np
 from datetime import datetime, timedelta
 from astropy.coordinates import EarthLocation, SkyCoord, TETE
@@ -45,31 +46,40 @@ STATION_POSITIONS = {
 
 def get_transit_time(date_str, ra_str, dec_str, antenna=32):
     """測定アンテナの位置で天体の視時角が0となるUTC時刻を求める。"""
+    return _solve_reference_time(date_str, ra_str, dec_str, antenna, apparent=True)
+
+
+def get_prd_reference_time(date_str, ra_str, dec_str):
+    """7月のPRDと同じく、山口32 mの視恒星時がカタログ赤経に一致する時刻。"""
+    return _solve_reference_time(date_str, ra_str, dec_str, 32, apparent=False)
+
+
+def _solve_reference_time(date_str, ra_str, dec_str, antenna, *, apparent):
     location = EarthLocation.from_geocentric(
         *STATION_POSITIONS[antenna], unit=u.m
     )
     target = SkyCoord(ra_str, dec_str, unit=(u.hourangle, u.deg), frame='icrs')
     midnight = Time(f"{date_str} 00:00:00", scale='utc')
 
-    # 視恒星時と同じ基準の視赤経（真赤道・真春分点）を使う。
-    apparent_ra = target.transform_to(TETE(obstime=midnight, location=location)).ra
-    lst = midnight.sidereal_time('apparent', longitude=location.lon)
-    ra_diff = (apparent_ra - lst).wrap_at(24 * u.hourangle)
+    def ra_minus_lst(epoch):
+        ra = target.ra
+        if apparent:
+            ra = target.transform_to(TETE(obstime=epoch, location=location)).ra
+        return ra - epoch.sidereal_time('apparent', longitude=location.lon)
+
+    ra_diff = ra_minus_lst(midnight).wrap_at(24 * u.hourangle)
     sidereal_rate = 0.9972695663
     t = midnight + ra_diff.hour * sidereal_rate * u.hour
 
-    # 観測日時の視赤経を逐次更新し、視時角0まで反復する。
     for _ in range(10):
-        apparent_ra = target.transform_to(TETE(obstime=t, location=location)).ra
-        lst = t.sidereal_time('apparent', longitude=location.lon)
-        ra_diff = (apparent_ra - lst).wrap_at(180 * u.deg)
+        ra_diff = ra_minus_lst(t).wrap_at(180 * u.deg)
 
         if abs(ra_diff.hour) < 1e-7:
             return t.to_datetime()
 
         t = t + ra_diff.hour * sidereal_rate * u.hour
 
-    raise RuntimeError("南中時刻の計算が収束しませんでした。")
+    raise RuntimeError("基準時刻の計算が収束しませんでした。")
 
 
 # ==========================================
@@ -273,9 +283,9 @@ def generate_prd_skd(obs_start_time, is_dry_run=False, output_dir=".", az_interv
     # 開始・終了時刻はPRDを生成した実際の時刻を使用する（UTC）。
     memo_dir = os.path.join(os.getcwd(), "Obs_log")
     os.makedirs(memo_dir, exist_ok=True)
-    memo_path = os.path.join(memo_dir, f"{obs_code}{suffix}_memo.log")
     memo_lines = [
         f"観測コード: {obs_code}{suffix}\n",
+        f"観測ディレクトリ: {os.path.abspath(output_dir)}\n",
         f"観測天体: {target_name}\n",
         f"観測開始 (UTC): {obs_start_time:%y/%j %H:%M:%S} / {obs_start_time:%y/%m/%d %H:%M:%S}\n",
         f"観測終了 (UTC): {obs_end_time:%y/%j %H:%M:%S} / {obs_end_time:%y/%m/%d %H:%M:%S}\n",
@@ -285,8 +295,16 @@ def generate_prd_skd(obs_start_time, is_dry_run=False, output_dir=".", az_interv
         f"参照アンテナ: 山口 {ant_ref} m\n",
         f"スキャン方向: {scan_axis.capitalize()}\n",
     ]
-    with open(memo_path, "x", encoding="utf-8") as f:
-        f.writelines(memo_lines)
+    # 別の保存先で同じ観測コードを使った場合も、既存のメモを保存する。
+    for number in count(1):
+        serial = "" if number == 1 else f"_{number}"
+        memo_path = os.path.join(memo_dir, f"{obs_code}{suffix}_memo{serial}.log")
+        try:
+            with open(memo_path, "x", encoding="utf-8") as f:
+                f.writelines(memo_lines)
+            break
+        except FileExistsError:
+            continue
 
     return prd_path
 
@@ -488,14 +506,13 @@ def reserve_observation_directory(obs_start_time, output_root):
     for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
         obs_code = f"{base_code}{letter}"
         output_dir = os.path.join(output_root, obs_code)
-        # 集約先にログが残っているコードも使用済みとして扱う。
-        if os.path.lexists(os.path.join(os.getcwd(), "Obs_log", f"{obs_code}_memo.log")):
-            continue
         try:
             # 存在確認と作成を同時に行い、既存フォルダーは決して再利用しない。
             os.mkdir(output_dir)
         except FileExistsError:
             continue
+        for name in ("raw", "fringe_search", "step_cor"):
+            os.mkdir(os.path.join(output_dir, name))
         return obs_code, output_dir
     raise FileExistsError(
         f"{base_code}A〜{base_code}Z はすべて使用済みです。保存先を変更してください。")
@@ -516,10 +533,12 @@ def generate_schedule(date_str, selected_target, antenna, scan_axis, output_root
     transit_time_exact = get_transit_time(date_str, target_ra_str, target_dec_str, antenna)
     dummy_epoch = datetime(2026, 1, 1)
     total_seconds, center_offset = generate_prd_skd(dummy_epoch, is_dry_run=True, az_interval_sec=0.5, scan_axis=scan_axis, half_edge=half_edge)
-    # ON点と移動時間を含む観測全体を南中の前後に均等に配置し、仰角変動を抑える。
+    # 両アンテナとも7月のPRDに合わせ、ON点・移動を含む観測全体の中間を基準にする。
+    # 視赤経から求めた実際の南中時刻は確認用に表示する。
     if start_time is None:
+        reference_time = get_prd_reference_time(date_str, target_ra_str, target_dec_str)
         midpoint_offset = timedelta(seconds=total_seconds / 2)
-        obs_start_time = (transit_time_exact - midpoint_offset + timedelta(microseconds=500000)).replace(microsecond=0)
+        obs_start_time = (reference_time - midpoint_offset + timedelta(microseconds=500000)).replace(microsecond=0)
     else:
         # 既存観測の再生成時には、指定された開始時刻を使用する。
         obs_start_time = start_time
@@ -558,7 +577,7 @@ def launch_gui():
     half_edge_var = tk.BooleanVar(value=False)
     output_var = tk.StringVar(value=os.path.dirname(os.path.abspath(__file__)))
     coords_var = tk.StringVar()
-    status_var = tk.StringVar(value='観測日をUTCの日付で入力してください。観測全体の中間を南中に合わせます。')
+    status_var = tk.StringVar(value='開始時刻が空欄の場合、観測全体の中間を旧PRDの基準時刻に合わせます。')
 
     ttk.Label(frame, text='観測日 (UTC)').grid(row=0, column=0, sticky='w', pady=5)
     ttk.Entry(frame, textvariable=date_var, width=16).grid(row=0, column=1, sticky='w', pady=5)
@@ -610,7 +629,7 @@ def launch_gui():
             output_dir, transit, start, center = result
             status_var.set(f'生成完了: {output_dir}')
             messagebox.showinfo('生成完了',
-                f'出力先: {output_dir}\n南中: {format_utc_millis(transit)} UTC\n'
+                f'出力先: {output_dir}\n南中（視赤経・参考）: {format_utc_millis(transit)} UTC\n'
                 f'中央走査 (Az=0, El=0): {format_utc_millis(center)} UTC\n'
                 f'開始: {start:%Y-%m-%d %H:%M:%S} UTC',
                 parent=root)
@@ -657,7 +676,7 @@ if __name__ == '__main__':
     if len(sys.argv) == 1 or sys.argv[1:] == ['--gui']:
         launch_gui()
     else:
-        parser = argparse.ArgumentParser(description='観測スケジュール生成（観測全体の中間を南中に合わせる。引数なしでGUIを起動）')
+        parser = argparse.ArgumentParser(description='観測スケジュール生成（観測全体の中間を旧PRDの基準時刻に合わせる。引数なしでGUIを起動）')
         parser.add_argument('--date', help='観測日 UTC (例: 2026-09-29)')
         parser.add_argument('--target-name', default=DEFAULT_TARGET, help='登録済み天体名')
         parser.add_argument('--list-targets', action='store_true', help='登録済み天体を表示')
@@ -699,7 +718,7 @@ if __name__ == '__main__':
         output_dir, transit, start, center = generate_schedule(
             args.date, selected, args.antenna, args.scan_axis, args.output_dir, args.half_edge, args.start_time)
         print(f'天体: {selected}  測定アンテナ: {args.antenna} m  走査方向: {args.scan_axis.upper()}')
-        print(f'南中: {format_utc_millis(transit)} UTC')
+        print(f'南中（視赤経・参考）: {format_utc_millis(transit)} UTC')
         print(f'中央走査 (Az=0, El=0): {format_utc_millis(center)} UTC')
         print(f'開始: {start:%Y-%m-%d %H:%M:%S} UTC')
         print(f'出力先: {output_dir}')
