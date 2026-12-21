@@ -6,6 +6,7 @@ import numpy as np
 from scipy.interpolate import griddata
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from holography_mc import (average_grid, grid_layout, regular_grid_axis, calibrate_phase,
+                           noisy_grids, aperture_from_beam,
                            correct_aperture_phase, remove_phase_tilt,
                            run_monte_carlo, noise_sigmas, SliceNoiseStatistics)
 
@@ -77,6 +78,22 @@ class MonteCarloTests(unittest.TestCase):
         np.testing.assert_array_equal(a['surface_trials_mm'], b['surface_trials_mm'])
         self.assertFalse(np.array_equal(a['surface_trials_mm'], self.simulate(.01, seed=1)['surface_trials_mm']))
         np.testing.assert_allclose(a['surface_std_mm'], a['surface_trials_mm'].std(axis=0, ddof=1))
+
+    def test_batched_on_calibration_matches_single_trials(self):
+        # Duplicate cell, nearest fill, wrapped ON phases and a partial last batch.
+        field = self.field * np.exp(2.8j)
+        sigma = np.linspace(.01, .08, len(field))
+        inputs = (field, sigma, self.times, self.on, np.arange(6), self.layout)
+        settings = dict(trials=53, seed=42, normalize_amplitude=True)
+        result = run_monte_carlo(*inputs, self.x, self.y, self.mask, [self.mask], .0355, **settings)
+        expected = []
+        for beam, _ in noisy_grids(*inputs, **settings):
+            phase = correct_aperture_phase(aperture_from_beam(beam))
+            residual, _, _ = remove_phase_tilt(phase, self.x, self.y, self.mask)
+            expected.append(residual * .0355 * 1000 / (4 * np.pi))
+        np.testing.assert_allclose(result["surface_trials_mm"], expected, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(result["surface_p84_mm"], np.percentile(expected, 84, axis=0),
+                                   rtol=0, atol=1e-10)
 
     def test_noise_sigmas_and_missing_snr(self):
         sigma, imputed = noise_sigmas([1, 2, .1, 1], [10, 10, 0, 20], [.5, .5, .5, 10])

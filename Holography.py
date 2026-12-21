@@ -283,7 +283,9 @@ parser.add_argument(
 )
 parser.add_argument(
     "--mc-trials", type=int, default=0, metavar="N",
-    help="熱雑音のモンテカルロ試行回数（既定: 0=実行しない、実行時は2以上。例: 300）。",
+    help="熱雑音のモンテカルロ試行回数（既定: 0=実行しない、実行時は2以上。例: 300）。\n"
+         "ON線形補間ではLinux上でC++版を自動ビルド（g++、OpenMP、FFTW3）。利用できない場合はNumPy版。\n"
+         "環境変数 HOLOGRAPHY_MC_WORKERS で並列数を指定（既定: 1000試行未満は4、1000試行以上は8、0でNumPy版）。",
 )
 parser.add_argument(
     "--slice-error-trials", type=int, default=200, metavar="N",
@@ -2393,7 +2395,8 @@ if args.mc_trials:
     mc["x_m"], mc["y_m"] = x, y
     mc["full_aperture_rms_mask"] = surface_full_aperture_mask
     mc["annulus_rms_mask"] = surface_rms_mask
-    np.savez_compressed(os.path.join(mc_dir, "uncertainty_maps.npz"), **mc)
+    # Trial maps are dominated by noise and compress poorly. Keep all arrays in the same NPZ.
+    np.savez(os.path.join(mc_dir, "uncertainty_maps.npz"), **mc)
     pd.DataFrame({"trial": np.arange(1, args.mc_trials + 1),
                   "full_aperture_rms_mm": mc["rms_trials_mm"][:, 0],
                   "annulus_rms_mm": mc["rms_trials_mm"][:, 1]}).to_csv(

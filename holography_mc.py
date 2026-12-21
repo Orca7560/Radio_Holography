@@ -1,4 +1,7 @@
 """Shared numerical steps and thermal-noise Monte Carlo for Holography.py."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+
 import numpy as np
 from scipy.interpolate import griddata, CubicSpline, PchipInterpolator
 
@@ -101,9 +104,15 @@ def aperture_from_beam(beam):
 
 def correct_aperture_phase(field):
     """Preserve the existing +/-135 degree, 180 degree correction exactly."""
-    phase = np.angle(field)
-    phase = np.where(phase > np.deg2rad(135), phase - np.pi, phase)
-    return np.where(phase < -np.deg2rad(135), phase + np.pi, phase)
+    return _fold_phase(np.asarray(np.angle(field)))
+
+
+def _fold_phase(phase):
+    """Fold a newly allocated phase array in place."""
+    threshold = np.deg2rad(135)
+    phase[phase > threshold] -= np.pi
+    phase[phase < -threshold] += np.pi
+    return phase
 
 
 def remove_phase_tilt(phase, x, y, fit_mask):
@@ -196,6 +205,126 @@ def slice_noise_errors(grids, beam_valid, aperture_valid, x, y, fit_mask, db_fac
             None if aperture_stats is None else aperture_stats.errors(aperture_valid))
 
 
+def _load_accelerator():
+    """Build once per source version, outside the checkout. Return None on unsupported hosts."""
+    import ctypes as ct
+    import hashlib
+    from pathlib import Path
+    import subprocess
+    import sys
+    import tempfile
+
+    if sys.platform != "linux":
+        return None
+    source = Path(__file__).with_suffix(".cpp")
+    try:
+        key = hashlib.sha256(source.read_bytes()).hexdigest()[:20]
+        cache = Path.home() / ".cache" / "radio_holography"
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = cache / f"mc-{os.uname().machine}-{key}.so"
+        if not target.exists():
+            # Publish atomically when several observations start together.
+            with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                binary = Path(tmp) / "mc.so"
+                subprocess.run(["g++", "-O3", "-std=c++17", "-fopenmp", "-fPIC", "-shared",
+                                str(source), "-o", str(binary), "-l:libfftw3.so.3"],
+                               capture_output=True, check=True)
+                os.replace(binary, target)
+        evaluate = ct.CDLL(str(target)).aperture_batch
+    except (OSError, subprocess.CalledProcessError, AttributeError, RuntimeError) as exc:
+        reason = exc.stderr.decode(errors="replace")[-400:] if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        print(f"[MC] C++ unavailable, using NumPy ({reason.strip()})")
+        return None
+
+    real = np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS")
+    complex_array = np.ctypeslib.ndpointer(np.complex128, flags="C_CONTIGUOUS")
+    index = np.ctypeslib.ndpointer(np.int64, flags="C_CONTIGUOUS")
+    evaluate.argtypes = [ct.c_int] * 4 + [ct.c_int64] * 3 + [
+        complex_array, real, real, real, real, index, index, real, index, index, index, index, complex_array]
+    evaluate.restype = ct.c_int
+    return evaluate
+
+
+def _linear_apertures(field, sigma, times, on, samples, layout, trials, seed, workers):
+    """Batch the default ON calibration. Preserve real/imaginary draw order per trial."""
+    from scipy import fft
+
+    field = np.ascontiguousarray(field, dtype=np.complex128)
+    sigma = np.ascontiguousarray(sigma, dtype=np.float64)
+    times = np.asarray(times, dtype=np.float64)
+    on = np.asarray(on)
+    samples = np.ascontiguousarray(samples, dtype=np.int64)
+    cell, count, nearest = (np.ascontiguousarray(v, dtype=np.int64) for v in layout)
+    # Check every array indexed by the native loop before passing pointers.
+    if (field.ndim != 1 or sigma.shape != field.shape or np.shape(times) != field.shape
+            or on.ndim != 1 or on.size < 2
+            or samples.ndim != 1 or cell.shape != samples.shape or count.ndim != 2
+            or nearest.shape != count.shape or np.any((samples < 0) | (samples >= field.size))
+            or np.any((cell < 0) | (cell >= count.size))
+            or np.any((nearest < 0) | (nearest >= count.size)) or np.any(count.ravel()[nearest] <= 0)):
+        raise ValueError("Invalid Monte Carlo measurement or grid layout")
+
+    nodes = times[on]
+    query = times[samples]
+    left = np.searchsorted(nodes, query, side="right") - 1
+    left = np.ascontiguousarray(np.clip(left, 0, len(nodes) - 2), dtype=np.int64)
+    weight = np.clip((query - nodes[left]) / (nodes[left + 1] - nodes[left]), 0., 1.)
+    weight = np.ascontiguousarray(weight, dtype=np.float64)
+    fill = np.fft.ifftshift(nearest)
+    shift = np.fft.fftshift(np.arange(count.size, dtype=np.int64).reshape(count.shape))
+    native = _load_accelerator() if workers > 0 else None
+    if native:
+        print(f"[MC] C++ / FFTW / OpenMP ({workers} threads)")
+    else:
+        print("[MC] NumPy / SciPy batch")
+    rng = np.random.default_rng(seed)
+    # Bound temporary storage independently of the number of requested trials.
+    batch = min(48 if native else 12, max(1, 262144 // max(field.size, count.size)))
+    for start in range(0, trials, batch):
+        n = min(trials - start, batch)
+        draws = rng.standard_normal((n, 2, field.size))
+        anchors = field[on] + sigma[on] * (draws[:, 0, on] + 1j * draws[:, 1, on])
+        phase = np.ascontiguousarray(np.unwrap(np.angle(anchors), axis=1))
+        amplitude = np.ascontiguousarray(np.abs(anchors * np.exp(-1j * phase)))
+        if not np.all(np.isfinite(amplitude) & (amplitude > 0)):
+            raise ValueError("ON amplitudes must be finite and positive.")
+        if native:
+            aperture = np.empty((n,) + count.shape, dtype=np.complex128)
+            status = native(min(workers, n), n, *count.shape, field.size, samples.size, len(nodes),
+                            field, sigma, draws, phase, amplitude, samples, left, weight,
+                            cell, count, fill, shift, aperture)
+            if status == 0:
+                yield aperture
+                continue
+            print("[MC] FFTW initialization failed, continuing with NumPy using the same draws")
+            native = None
+
+        def interpolate(values):
+            return (1 - weight) * values[:, left] + weight * values[:, left + 1]
+
+        noisy = field + sigma * (draws[:, 0] + 1j * draws[:, 1])
+        corrected = noisy[:, samples] * np.exp(-1j * interpolate(phase)) / interpolate(amplitude)
+        grid = np.zeros((n, count.size), dtype=complex)
+        np.add.at(grid, (slice(None), cell), corrected)
+        beam = grid[:, fill] / count.ravel()[fill]
+        yield fft.ifft2(beam).reshape(n, -1)[:, shift]
+
+
+def _map_percentiles(values, workers):
+    """Reduce independent pixel blocks, preserving exact NumPy linear quantiles."""
+    if workers <= 1:
+        return np.percentile(values, [16, 84], axis=0)
+
+    def reduce_block(block):
+        # Private contiguous trial vectors keep the saved trial order intact.
+        vectors = np.moveaxis(block, 0, -1).copy(order="C")
+        return np.percentile(vectors, [16, 84], axis=-1, overwrite_input=True)
+
+    chunks = np.array_split(values, min(2 * workers, values.shape[1]), axis=1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return np.concatenate(list(pool.map(reduce_block, chunks)), axis=1)
+
+
 def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout,
                     x, y, fit_mask, rms_masks, wavelength, trials, seed=None,
                     linear_fit=False, progress=None, normalize_amplitude=False, method="linear"):
@@ -206,7 +335,7 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
     """
     shape = layout[1].shape
     amplitudes = np.empty((trials,) + shape)
-    raw_phases = np.empty_like(amplitudes)
+    phase_deltas = np.empty_like(amplitudes)
     surfaces = np.empty_like(amplitudes)
     metrics = np.empty((trials, len(rms_masks)))
     factor = wavelength * 1000 / (4 * np.pi)
@@ -216,34 +345,72 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
     nominal_grid, _ = average_grid(nominal[measurement_indices], layout)
     nominal_aperture = aperture_from_beam(nominal_grid)
     nominal_phase = np.angle(nominal_aperture)
-    nominal_branch = np.abs(nominal_phase) > np.deg2rad(135)
+    threshold = np.deg2rad(135)
+    nominal_branch = np.abs(nominal_phase) > threshold
     branch_count = np.zeros(shape, dtype=int)
-    grids = noisy_grids(field, sigma, times, on_indices, measurement_indices, layout,
-                        trials, seed, linear_fit, normalize_amplitude, method)
-    for trial, (beam, _) in enumerate(grids):
-        aperture = aperture_from_beam(beam)
-        amplitudes[trial] = np.abs(aperture)
-        raw_phases[trial] = np.angle(aperture)
-        branch_count += ((np.abs(raw_phases[trial]) > np.deg2rad(135)) != nominal_branch)
-        phase, _, _ = remove_phase_tilt(correct_aperture_phase(aperture), x, y, fit_mask)
-        surfaces[trial] = phase * factor
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    # On the 81 x 81 raster, extra threads pay off for longer runs.
+    default_workers = 8 if trials >= 1000 else 4
+    workers = int(os.getenv("HOLOGRAPHY_MC_WORKERS", str(default_workers)))
+    if workers < 0:
+        raise ValueError("HOLOGRAPHY_MC_WORKERS must be nonnegative")
+    workers = min(workers, available, trials)
+    if (normalize_amplitude and not linear_fit and method == "linear"
+            and np.asarray(on_indices).dtype.kind in "iu"
+            and np.asarray(measurement_indices).dtype.kind in "iu"
+            and np.shape(sigma) == np.shape(field)):
+        batches = _linear_apertures(field, sigma, times, on_indices, measurement_indices,
+                                    layout, trials, seed, workers)
+    else:
+        grids = noisy_grids(field, sigma, times, on_indices, measurement_indices, layout,
+                            trials, seed, linear_fit, normalize_amplitude, method)
+        batches = (aperture_from_beam(beam)[None, ...] for beam, _ in grids)
+
+    # Fixed geometry permits a single least-squares pseudoinverse for all trials.
+    design = np.column_stack((x[fit_mask], y[fit_mask], np.ones(np.count_nonzero(fit_mask))))
+    inverse = np.linalg.pinv(design, rcond=np.finfo(float).eps * max(design.shape))
+    unit_sum = np.zeros(shape, dtype=complex)
+    start = 0
+    for aperture in batches:
+        stop = start + len(aperture)
+        part = slice(start, stop)
+        amp = amplitudes[part]
+        np.abs(aperture, out=amp)
+        # Unit phasor for circular statistics, including angle(0) = 0.
+        unit = np.divide(aperture, amp, out=np.ones_like(aperture), where=amp != 0)
+        unit_sum += unit.sum(axis=0)
+        raw = np.angle(aperture)
+        branch_count += np.count_nonzero((np.abs(raw) > threshold) != nominal_branch, axis=0)
+        delta = phase_deltas[part]
+        np.subtract(raw, nominal_phase, out=delta)
+        delta[delta > np.pi] -= 2 * np.pi
+        delta[delta < -np.pi] += 2 * np.pi
+
+        _fold_phase(raw)
+        a, b, c = inverse @ raw[:, fit_mask].T
+        plane = a[:, None, None] * x + b[:, None, None] * y + c[:, None, None]
+        surfaces[part] = (raw - plane) * factor
         for column, mask in enumerate(rms_masks):
-            metrics[trial, column] = np.sqrt(np.mean(surfaces[trial][mask] ** 2))
+            metrics[part, column] = np.sqrt(np.mean(surfaces[part, mask] ** 2, axis=1))
         if progress is not None:
-            progress(trial + 1, trials)
-    # Wrapped differences avoid artificial 360 degree jumps in raw phase.
-    residual_phase = np.angle(np.exp(1j * (raw_phases - nominal_phase)))
-    circular_mean = np.angle(np.mean(np.exp(1j * raw_phases), axis=0))
-    resultant = np.abs(np.mean(np.exp(1j * raw_phases), axis=0))
+            for done in range(start + 1, stop + 1):
+                progress(done, trials)
+        start = stop
+
+    mean_unit = unit_sum / trials
+    circular_mean = np.angle(mean_unit)
+    resultant = np.abs(mean_unit)
     circular_std = np.sqrt(-2 * np.log(np.clip(resultant, np.finfo(float).tiny, 1)))
+    phase_lo, phase_hi = _map_percentiles(phase_deltas, workers)
+    surface_lo, surface_hi = _map_percentiles(surfaces, workers)
     return dict(amplitude_mean=amplitudes.mean(axis=0),
                 amplitude_std=amplitudes.std(axis=0, ddof=1),
                 raw_phase_mean_rad=circular_mean, raw_phase_circular_std_rad=circular_std,
-                raw_phase_delta_p16_rad=np.percentile(residual_phase, 16, axis=0),
-                raw_phase_delta_p84_rad=np.percentile(residual_phase, 84, axis=0),
+                raw_phase_delta_p16_rad=phase_lo,
+                raw_phase_delta_p84_rad=phase_hi,
                 surface_mean_mm=surfaces.mean(axis=0), surface_std_mm=surfaces.std(axis=0, ddof=1),
-                surface_p16_mm=np.percentile(surfaces, 16, axis=0),
-                surface_p84_mm=np.percentile(surfaces, 84, axis=0),
+                surface_p16_mm=surface_lo,
+                surface_p84_mm=surface_hi,
                 surface_trials_mm=surfaces, rms_trials_mm=metrics,
                 phase_branch_change_fraction=branch_count / trials,
                 nominal_aperture=nominal_aperture)
