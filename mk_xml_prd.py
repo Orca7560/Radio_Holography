@@ -383,6 +383,7 @@ def generate_skd_from_prd(prd_filepath, skd_filepath, output_filepath, scan_axis
 # 3. PRD 解析 ＆ XML ファイル生成関数
 # ==========================================
 def parse_prd_and_generate_xml(prd_filepath, output_dir, suffix="", scan_axis="az", *, legacy_schedule=False):
+    """PRDの時刻をそのまま使う。legacy_schedule は旧呼び出しとの互換性のため受け付ける。"""
     if not os.path.exists(prd_filepath):
         print(f"エラー: {prd_filepath} が見つかりません。")
         return
@@ -431,12 +432,11 @@ def parse_prd_and_generate_xml(prd_filepath, output_dir, suffix="", scan_axis="a
             if dt_sec > 20:
                 processes.append({"type": "SCAN", "start": p1["time"], "length": int(dt_sec), "ra": p1["ra"], "dec": p1["dec"]})
 
-    # 旧XMLはPRDの走査区間そのまま。通常はラグ補正用に前後1秒を確保する。
+    # 開始時刻の決め方にかかわらず、走査の前後にラグ補正用の1秒を確保する。
     # lengthは積分時間ではなく共通epochからの終了秒数。
-    scan_padding = 0 if legacy_schedule else 1
     for p in processes:
         nominal_skip = int((p['start'] - global_epoch_dt).total_seconds())
-        padding = scan_padding if p['type'] == 'SCAN' else 0
+        padding = 1 if p['type'] == 'SCAN' else 0
         p['adj_skip'] = nominal_skip - padding
         p['adj_length'] = nominal_skip + p['length'] + padding
         if p['adj_skip'] < 0 or global_epoch_dt + timedelta(seconds=p['adj_length']) > lines_data[-1]['time']:
@@ -480,8 +480,7 @@ def parse_prd_and_generate_xml(prd_filepath, output_dir, suffix="", scan_axis="a
 {process_section}
 </schedule>"""
         out_path = os.path.join(output_dir, xml_filename)
-        # 旧観測のWindows版XMLをLinux上でも同じ改行で再生成する。
-        with open(out_path, 'w', encoding='utf-8', newline='\r\n' if legacy_schedule else None) as f:
+        with open(out_path, 'w', encoding='utf-8') as f:
             f.write(xml_content)
 
     build_xml(processes, f"{obscode}{suffix}_KL_X_all.xml")
@@ -552,8 +551,7 @@ def generate_schedule(date_str, selected_target, antenna, scan_axis, output_root
     measured_skd = os.path.join(output_dir, f'{obs_code}{ant_meas}.skd')
     prd_based_skd = os.path.join(output_dir, f'{obs_code}{ant_meas}_from_prd.skd')
     generate_skd_from_prd(prd_filepath, measured_skd, prd_based_skd, scan_axis)
-    parse_prd_and_generate_xml(prd_filepath, output_dir=output_dir, scan_axis=scan_axis,
-                               legacy_schedule=legacy_schedule)
+    parse_prd_and_generate_xml(prd_filepath, output_dir=output_dir, scan_axis=scan_axis)
 
     return output_dir, transit_time_exact, obs_start_time, center_scan_time
 
@@ -582,7 +580,7 @@ def launch_gui():
     legacy_var = tk.BooleanVar(value=False)
     output_var = tk.StringVar(value=os.path.dirname(os.path.abspath(__file__)))
     coords_var = tk.StringVar()
-    status_var = tk.StringVar(value='開始時刻が空欄の場合、選択した方式で自動計算します。')
+    status_var = tk.StringVar(value='開始時刻が空欄の場合は選択した基準で計算します。相関は各走査の前後に1秒ずつ追加します。')
 
     ttk.Label(frame, text='観測日 (UTC)').grid(row=0, column=0, sticky='w', pady=5)
     ttk.Entry(frame, textvariable=date_var, width=16).grid(row=0, column=1, sticky='w', pady=5)
@@ -624,10 +622,10 @@ def launch_gui():
     ttk.Label(frame, text='開始時刻 (UTC・任意)').grid(row=7, column=0, sticky='w', pady=5)
     ttk.Entry(frame, textvariable=start_time_var, width=16).grid(row=7, column=1, sticky='w', pady=5)
     ttk.Label(frame, text='HH:MM:SS（空欄で自動計算）').grid(row=7, column=2, columnspan=2, sticky='w', padx=8)
-    ttk.Label(frame, text='スケジュール方式').grid(row=8, column=0, sticky='w', pady=5)
-    ttk.Radiobutton(frame, text='7月方式（観測全体の中間・相関43秒）',
+    ttk.Label(frame, text='開始時刻の計算基準').grid(row=8, column=0, sticky='w', pady=5)
+    ttk.Radiobutton(frame, text='観測全体の中間（7月のPRD）',
                     variable=legacy_var, value=False).grid(row=8, column=1, columnspan=3, sticky='w')
-    ttk.Radiobutton(frame, text='10月の旧方式（中央走査の原点通過・相関41秒）',
+    ttk.Radiobutton(frame, text='中央走査の原点通過（10月のPRD）',
                     variable=legacy_var, value=True).grid(row=9, column=1, columnspan=3, sticky='w')
 
     def finish(result=None, error=None):
@@ -695,9 +693,9 @@ if __name__ == '__main__':
         parser.add_argument('--antenna', type=int, choices=(32, 34), default=32)
         parser.add_argument('--scan-axis', choices=('az', 'el'), default='az')
         parser.add_argument('--half-edge', action='store_true', help='各走査列の最初と最後を0.25秒積分にする')
-        parser.add_argument('--legacy-schedule', action='store_true',
-                            help='10月の旧方式を再現（中央走査基準・相関41秒）。既定は観測全体の中間・相関43秒。'
-                                 '--start-time または --from-prd 指定時は指定時刻を優先し、相関の前後余裕を省く。')
+        parser.add_argument('--center-scan', '--legacy-schedule', dest='legacy_schedule', action='store_true',
+                            help='中央走査の原点通過を基準に開始時刻を計算する（10月のPRD）。既定は観測全体の中間。'
+                                 '相関は両方式とも走査の前後に1秒ずつ追加。--start-time と --from-prd の時刻を優先。')
         parser.add_argument('--output-dir', default='.', help='保存先の親フォルダー')
         parser.add_argument('--start-time', type=lambda value: datetime.strptime(value, '%Y-%m-%d %H:%M:%S'), help='観測開始UTCを明示指定（例: 2026-07-03 08:21:00）')
         parser.add_argument('--from-prd', help='既存PRDの時刻・座標を維持してXMLのみを再生成する')
@@ -720,8 +718,7 @@ if __name__ == '__main__':
             target_name = source
             if not os.path.isdir(args.output_dir):
                 parser.error('保存先フォルダーが存在しません')
-            parse_prd_and_generate_xml(args.from_prd, args.output_dir, scan_axis=args.scan_axis,
-                                       legacy_schedule=args.legacy_schedule)
+            parse_prd_and_generate_xml(args.from_prd, args.output_dir, scan_axis=args.scan_axis)
             print(f'PRDの時刻を維持してXMLを生成しました: {args.output_dir}')
             parser.exit()
         if not args.date:
