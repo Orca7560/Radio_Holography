@@ -520,7 +520,7 @@ def reserve_observation_directory(obs_start_time, output_root):
 
 
 def generate_schedule(date_str, selected_target, antenna, scan_axis, output_root='.', half_edge=False,
-                      start_time=None, *, legacy_schedule=False):
+                      start_time=None, *, legacy_schedule=True):
     """0.5秒間隔のPRD/SKD/XMLを生成し、出力先を返す。"""
     global target_name, target_ra_str, target_dec_str, ant_meas, ant_ref
     datetime.strptime(date_str, '%Y-%m-%d')
@@ -577,7 +577,7 @@ def launch_gui():
     antenna_var = tk.IntVar(value=32)
     axis_var = tk.StringVar(value='az')
     half_edge_var = tk.BooleanVar(value=False)
-    legacy_var = tk.BooleanVar(value=False)
+    legacy_var = tk.BooleanVar(value=True)
     output_var = tk.StringVar(value=os.path.dirname(os.path.abspath(__file__)))
     coords_var = tk.StringVar()
     status_var = tk.StringVar(value='開始時刻が空欄の場合は選択した基準で計算します。相関は各走査の前後に1秒ずつ追加します。')
@@ -623,10 +623,10 @@ def launch_gui():
     ttk.Entry(frame, textvariable=start_time_var, width=16).grid(row=7, column=1, sticky='w', pady=5)
     ttk.Label(frame, text='HH:MM:SS（空欄で自動計算）').grid(row=7, column=2, columnspan=2, sticky='w', padx=8)
     ttk.Label(frame, text='開始時刻の計算基準').grid(row=8, column=0, sticky='w', pady=5)
-    ttk.Radiobutton(frame, text='観測全体の中間（7月のPRD）',
-                    variable=legacy_var, value=False).grid(row=8, column=1, columnspan=3, sticky='w')
     ttk.Radiobutton(frame, text='中央走査の原点通過（10月のPRD）',
-                    variable=legacy_var, value=True).grid(row=9, column=1, columnspan=3, sticky='w')
+                    variable=legacy_var, value=True).grid(row=8, column=1, columnspan=3, sticky='w')
+    ttk.Radiobutton(frame, text='観測全体の中間（7月のPRD）',
+                    variable=legacy_var, value=False).grid(row=9, column=1, columnspan=3, sticky='w')
 
     def finish(result=None, error=None):
         generate_button.config(state='normal')
@@ -686,16 +686,21 @@ if __name__ == '__main__':
     if len(sys.argv) == 1 or sys.argv[1:] == ['--gui']:
         launch_gui()
     else:
-        parser = argparse.ArgumentParser(description='観測スケジュール生成（観測全体の中間を旧PRDの基準時刻に合わせる。引数なしでGUIを起動）')
+        parser = argparse.ArgumentParser(
+            description='観測スケジュール生成（既定は中央走査の原点通過を旧PRDの基準時刻に合わせる。引数なしでGUIを起動）',
+            epilog='相関は両方式とも走査の前後に1秒ずつ追加。--start-time と --from-prd の時刻を優先。')
         parser.add_argument('--date', help='観測日 UTC (例: 2026-09-29)')
         parser.add_argument('--target-name', default=DEFAULT_TARGET, help='登録済み天体名')
         parser.add_argument('--list-targets', action='store_true', help='登録済み天体を表示')
         parser.add_argument('--antenna', type=int, choices=(32, 34), default=32)
         parser.add_argument('--scan-axis', choices=('az', 'el'), default='az')
         parser.add_argument('--half-edge', action='store_true', help='各走査列の最初と最後を0.25秒積分にする')
-        parser.add_argument('--center-scan', '--legacy-schedule', dest='legacy_schedule', action='store_true',
-                            help='中央走査の原点通過を基準に開始時刻を計算する（10月のPRD）。既定は観測全体の中間。'
-                                 '相関は両方式とも走査の前後に1秒ずつ追加。--start-time と --from-prd の時刻を優先。')
+        timing = parser.add_mutually_exclusive_group()
+        timing.add_argument('--center-scan', '--legacy-schedule', dest='legacy_schedule', action='store_true',
+                            help='中央走査の原点通過を基準に開始時刻を計算する（既定、10月のPRD）。')
+        timing.add_argument('--observation-midpoint', dest='legacy_schedule', action='store_false',
+                            help='ON点・移動を含む観測全体の中間を基準に開始時刻を計算する（7月のPRD）。')
+        parser.set_defaults(legacy_schedule=True)
         parser.add_argument('--output-dir', default='.', help='保存先の親フォルダー')
         parser.add_argument('--start-time', type=lambda value: datetime.strptime(value, '%Y-%m-%d %H:%M:%S'), help='観測開始UTCを明示指定（例: 2026-07-03 08:21:00）')
         parser.add_argument('--from-prd', help='既存PRDの時刻・座標を維持してXMLのみを再生成する')
