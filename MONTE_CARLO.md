@@ -1,5 +1,8 @@
 # ホログラフィ測定値の熱雑音による不確かさ
 
+Linux・WSL 向けの高速版と beam_184F による実測は [C++・Fortran・Rust の比較と実行方法](mc_native/README.md) を参照。
+従来の自動選択はそのまま使えます。
+
 ## 実行
 
 ```bash

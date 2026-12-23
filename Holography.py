@@ -287,6 +287,10 @@ parser.add_argument(
          "ON線形補間ではLinux上でC++版を自動ビルド（g++、OpenMP、FFTW3）。利用できない場合はNumPy版。\n"
          "環境変数 HOLOGRAPHY_MC_WORKERS で並列数を指定（既定: 1000試行未満は4、1000試行以上は8、0でNumPy版）。",
 )
+parser.add_argument("--mc-backend", choices=("auto", "numpy", "cpp", "fortran", "rust"), default="auto",
+                    help="autoは従来の自動選択。cpp, fortran, rustは事前ビルドした線形ON補間用。")
+parser.add_argument("--mc-save-inputs", action="store_true",
+                    help="MCの再計算と速度比較用に観測配列をmonte_carlo/inputs.npzへ保存。")
 parser.add_argument(
     "--slice-error-trials", type=int, default=200, metavar="N",
     help="断面のSNR由来1σを求めるMC試行数（既定: 200、0で非表示）。鏡面RMSの --mc-trials とは独立。",
@@ -329,6 +333,16 @@ if args.meas_elevation is not None and not 0 <= args.meas_elevation <= 90:
 
 if args.mc_trials != 0 and args.mc_trials < 2:
     parser.error("--mc-trials は0（無効）または2以上にしてください。")
+if not args.mc_trials and (args.mc_save_inputs or args.mc_backend != "auto"):
+    parser.error("--mc-backend の指定または --mc-save-inputs には --mc-trials 2 以上が必要です。")
+if args.mc_backend in ("cpp", "fortran", "rust"):
+    if args.on_phase_linear_fit or args.on_method != "linear":
+        parser.error("高速版はONの線形補間に対応しています。ほかの補正では --mc-backend auto を使用してください。")
+    from mc_native import _load
+    try:
+        _load(args.mc_backend)
+    except RuntimeError as exc:
+        parser.error(str(exc))
 if args.slice_error_trials != 0 and args.slice_error_trials < 2:
     parser.error("--slice-error-trials は0（無効）または2以上にしてください。")
 if args.mc_seed is not None and args.mc_seed < 0:
@@ -2390,10 +2404,18 @@ if args.mc_trials:
     def mc_progress(done, total):
         if done == 1 or done == total or done % max(1, total // 10) == 0:
             print(f"[MC] {done}/{total}", flush=True)
+    if args.mc_save_inputs:
+        np.savez(os.path.join(mc_dir, "inputs.npz"), field=mc_input_field, sigma=mc_sigma,
+                 times=mc_input_times, on_indices=on_idx, measurement_indices=measurement_indices,
+                 cell=mc_layout[0], count=mc_layout[1], nearest=mc_layout[2],
+                 x=X, y=Y, fit_mask=fit_mask,
+                 rms_masks=np.stack((surface_full_aperture_mask, surface_rms_mask)),
+                 wavelength=wavelength, method=args.on_method, linear_fit=ON_PHASE_LINEAR_FIT)
     mc = run_monte_carlo(
         mc_input_field, mc_sigma, mc_input_times, on_idx, measurement_indices, mc_layout,
         X, Y, fit_mask, (surface_full_aperture_mask, surface_rms_mask), wavelength,
-        args.mc_trials, mc_seed, ON_PHASE_LINEAR_FIT, mc_progress, normalize_amplitude=True, method=args.on_method)
+        args.mc_trials, mc_seed, ON_PHASE_LINEAR_FIT, mc_progress, normalize_amplitude=True,
+        method=args.on_method, backend=args.mc_backend)
     # Guard against accidental divergence between the nominal and MC pipelines.
     if not np.allclose(mc["nominal_aperture"], aperture, rtol=1e-12, atol=1e-14):
         raise RuntimeError("通常解析とMCの基準開口面が一致しません。")
@@ -2410,6 +2432,7 @@ if args.mc_trials:
                   "annulus_rms_mm": mc["rms_trials_mm"][:, 1]}).to_csv(
                       os.path.join(mc_dir, "rms_trials.csv"), index=False)
     summary = dict(trials=args.mc_trials, seed=mc_seed, numpy_version=np.__version__, antenna_m=D,
+                   requested_backend=args.mc_backend,
                    wavelength_m=wavelength, input_file=os.path.abspath(BEAM_FILE),
                    scope="Thermal-noise propagation conditional on fixed geometry and ON selection; observed data used as signal estimate.",
                    on_phase_method="linear_fit" if ON_PHASE_LINEAR_FIT else ("interpolation" if args.on_method == "linear" else args.on_method),

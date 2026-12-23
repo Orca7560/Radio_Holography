@@ -252,10 +252,8 @@ def _load_accelerator():
     return evaluate
 
 
-def _linear_apertures(field, sigma, times, on, samples, layout, trials, seed, workers):
-    """Batch the default ON calibration. Preserve real/imaginary draw order per trial."""
-    from scipy import fft
-
+def _linear_setup(field, sigma, times, on, samples, layout):
+    """Validate the indices and prepare common interpolation and FFT mappings."""
     field = np.ascontiguousarray(field, dtype=np.complex128)
     sigma = np.ascontiguousarray(sigma, dtype=np.float64)
     times = np.asarray(times, dtype=np.float64)
@@ -264,7 +262,7 @@ def _linear_apertures(field, sigma, times, on, samples, layout, trials, seed, wo
     cell, count, nearest = (np.ascontiguousarray(v, dtype=np.int64) for v in layout)
     # Check every array indexed by the native loop before passing pointers.
     if (field.ndim != 1 or sigma.shape != field.shape or np.shape(times) != field.shape
-            or on.ndim != 1 or on.size < 2
+            or on.ndim != 1 or on.size < 2 or np.any((on < 0) | (on >= field.size))
             or samples.ndim != 1 or cell.shape != samples.shape or count.ndim != 2
             or nearest.shape != count.shape or np.any((samples < 0) | (samples >= field.size))
             or np.any((cell < 0) | (cell >= count.size))
@@ -272,6 +270,8 @@ def _linear_apertures(field, sigma, times, on, samples, layout, trials, seed, wo
         raise ValueError("Invalid Monte Carlo measurement or grid layout")
 
     nodes = times[on]
+    if not np.all(np.diff(nodes) > 0):
+        raise ValueError("ON epochs must be strictly increasing")
     query = times[samples]
     left = np.searchsorted(nodes, query, side="right") - 1
     left = np.ascontiguousarray(np.clip(left, 0, len(nodes) - 2), dtype=np.int64)
@@ -279,14 +279,12 @@ def _linear_apertures(field, sigma, times, on, samples, layout, trials, seed, wo
     weight = np.ascontiguousarray(weight, dtype=np.float64)
     fill = np.fft.ifftshift(nearest)
     shift = np.fft.fftshift(np.arange(count.size, dtype=np.int64).reshape(count.shape))
-    native = _load_accelerator() if workers > 0 else None
-    if native:
-        print(f"[MC] C++ / FFTW / OpenMP ({workers} threads)")
-    else:
-        print("[MC] NumPy / SciPy batch")
+    return field, sigma, on, samples, cell, count, left, weight, fill, shift
+
+
+def _linear_draws(field, sigma, on, trials, seed, batch):
+    """Use the same PCG64 sequence for every implementation, independent of batch size."""
     rng = np.random.default_rng(seed)
-    # Bound temporary storage independently of the number of requested trials.
-    batch = min(48 if native else 12, max(1, 262144 // max(field.size, count.size)))
     for start in range(0, trials, batch):
         n = min(trials - start, batch)
         draws = rng.standard_normal((n, 2, field.size))
@@ -295,9 +293,26 @@ def _linear_apertures(field, sigma, times, on, samples, layout, trials, seed, wo
         amplitude = np.ascontiguousarray(np.abs(anchors * np.exp(-1j * phase)))
         if not np.all(np.isfinite(amplitude) & (amplitude > 0)):
             raise ValueError("ON amplitudes must be finite and positive.")
+        yield draws, phase, amplitude
+
+
+def _linear_apertures(field, sigma, times, on, samples, layout, trials, seed, workers):
+    """Batch the default ON calibration. Preserve real/imaginary draw order per trial."""
+    from scipy import fft
+
+    field, sigma, on, samples, cell, count, left, weight, fill, shift = _linear_setup(
+        field, sigma, times, on, samples, layout)
+    native = _load_accelerator() if workers > 0 else None
+    if native:
+        print(f"[MC] C++ / FFTW / OpenMP ({workers} threads)")
+    else:
+        print("[MC] NumPy / SciPy batch")
+    batch = min(48 if native else 12, max(1, 262144 // max(field.size, count.size)))
+    for draws, phase, amplitude in _linear_draws(field, sigma, on, trials, seed, batch):
+        n = len(draws)
         if native:
             aperture = np.empty((n,) + count.shape, dtype=np.complex128)
-            status = native(min(workers, n), n, *count.shape, field.size, samples.size, len(nodes),
+            status = native(min(workers, n), n, *count.shape, field.size, samples.size, len(on),
                             field, sigma, draws, phase, amplitude, samples, left, weight,
                             cell, count, fill, shift, aperture)
             if status == 0:
@@ -334,12 +349,16 @@ def _map_percentiles(values, workers):
 
 def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout,
                     x, y, fit_mask, rms_masks, wavelength, trials, seed=None,
-                    linear_fit=False, progress=None, normalize_amplitude=False, method="linear"):
+                    linear_fit=False, progress=None, normalize_amplitude=False, method="linear",
+                    backend="auto"):
     """Propagate independent complex noise on original points including ONs.
 
     Geometry, peak shift, gridding assignment, ON membership and RMS masks are
     fixed at their nominal values. Every trial refits the ON phase and tilt.
     """
+    if backend not in ("auto", "numpy", "cpp", "fortran", "rust"):
+        raise ValueError("Unknown Monte Carlo backend")
+    fused = backend not in ("auto", "numpy")
     shape = layout[1].shape
     amplitudes = np.empty((trials,) + shape)
     phase_deltas = np.empty_like(amplitudes)
@@ -352,9 +371,6 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
     nominal_grid, _ = average_grid(nominal[measurement_indices], layout)
     nominal_aperture = aperture_from_beam(nominal_grid)
     nominal_phase = np.angle(nominal_aperture)
-    threshold = np.deg2rad(135)
-    nominal_branch = np.abs(nominal_phase) > threshold
-    branch_count = np.zeros(shape, dtype=int)
     available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     # On the 81 x 81 raster, extra threads pay off for longer runs.
     default_workers = 8 if trials >= 1000 else 4
@@ -362,20 +378,35 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
     if workers < 0:
         raise ValueError("HOLOGRAPHY_MC_WORKERS must be nonnegative")
     workers = min(workers, available, trials)
-    if (normalize_amplitude and not linear_fit and method == "linear"
+    linear = (normalize_amplitude and not linear_fit and method == "linear"
             and np.asarray(on_indices).dtype.kind in "iu"
             and np.asarray(measurement_indices).dtype.kind in "iu"
-            and np.shape(sigma) == np.shape(field)):
+            and np.shape(sigma) == np.shape(field))
+    if fused and (not linear or not workers or trials < 2):
+        raise ValueError("Native MC needs linear ON interpolation, amplitude normalization, "
+                         "index vectors, positive workers and at least two trials")
+    # Fixed geometry permits a single least-squares pseudoinverse for all trials.
+    design = np.column_stack((x[fit_mask], y[fit_mask], np.ones(np.count_nonzero(fit_mask))))
+    inverse = np.linalg.pinv(design, rcond=np.finfo(float).eps * max(design.shape))
+    if fused:
+        from mc_native import propagate
+        setup = _linear_setup(field, sigma, times, on_indices, measurement_indices, layout)
+        unit_sum, branch_count = propagate(
+            backend, setup, _linear_draws, workers, seed, progress, x, y, fit_mask, inverse,
+            rms_masks, nominal_phase, factor, amplitudes, phase_deltas, surfaces, metrics)
+        return _summarize(amplitudes, phase_deltas, surfaces, metrics, unit_sum, branch_count,
+                          nominal_aperture, workers)
+
+    if linear:
         batches = _linear_apertures(field, sigma, times, on_indices, measurement_indices,
-                                    layout, trials, seed, workers)
+                                    layout, trials, seed, 0 if backend == "numpy" else workers)
     else:
         grids = noisy_grids(field, sigma, times, on_indices, measurement_indices, layout,
                             trials, seed, linear_fit, normalize_amplitude, method)
         batches = (aperture_from_beam(beam)[None, ...] for beam, _ in grids)
-
-    # Fixed geometry permits a single least-squares pseudoinverse for all trials.
-    design = np.column_stack((x[fit_mask], y[fit_mask], np.ones(np.count_nonzero(fit_mask))))
-    inverse = np.linalg.pinv(design, rcond=np.finfo(float).eps * max(design.shape))
+    threshold = np.deg2rad(135)
+    nominal_branch = np.abs(nominal_phase) > threshold
+    branch_count = np.zeros(shape, dtype=int)
     unit_sum = np.zeros(shape, dtype=complex)
     start = 0
     for aperture in batches:
@@ -403,7 +434,13 @@ def run_monte_carlo(field, sigma, times, on_indices, measurement_indices, layout
             for done in range(start + 1, stop + 1):
                 progress(done, trials)
         start = stop
+    return _summarize(amplitudes, phase_deltas, surfaces, metrics, unit_sum, branch_count,
+                      nominal_aperture, workers)
 
+
+def _summarize(amplitudes, phase_deltas, surfaces, metrics, unit_sum, branch_count,
+               nominal_aperture, workers):
+    trials = len(amplitudes)
     mean_unit = unit_sum / trials
     circular_mean = np.angle(mean_unit)
     resultant = np.abs(mean_unit)
