@@ -132,14 +132,21 @@ def quadrature_sigma(amplitude, snr, snr_definition):
     return np.where(valid, sigma, np.nan)
 
 
+def zero_fill_mask(amplitude, snr, length):
+    """corr_fringe marks out-of-range grid points with zero exposure, Amp and SNR."""
+    return (np.asarray(length) == 0) & (np.asarray(amplitude) == 0) & (np.asarray(snr) == 0)
+
+
 def noise_sigmas(amplitude, snr, length, snr_definition="quadrature", *, allow_missing=False):
     """Estimate per-quadrature SD, filling invalid estimates from equal exposures."""
     if snr_definition not in ("quadrature", "mean-amplitude"):
         raise ValueError(f"Unknown SNR definition: {snr_definition}")
     amplitude, length = np.asarray(amplitude, dtype=float), np.asarray(length, dtype=float)
-    if not np.all(np.isfinite(amplitude) & (amplitude >= 0) & np.isfinite(length) & (length > 0)):
+    fixed = zero_fill_mask(amplitude, snr, length)
+    if not np.all(np.isfinite(amplitude) & (amplitude >= 0) & np.isfinite(length) & ((length > 0) | fixed)):
         raise ValueError('Monte Carlo requires finite nonnegative Amp and positive Length.')
     sigma = quadrature_sigma(amplitude, snr, snr_definition)
+    sigma[fixed] = 0.0
     valid = np.isfinite(sigma)
     imputed = ~valid
     for index in np.flatnonzero(imputed):

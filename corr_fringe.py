@@ -5,9 +5,9 @@ Example:
   python corr_fringe_v5.py I25231Y --only-frinZ-freq --scan-half --scan-lag-ms -100
 
 Negative lag moves integration boundaries earlier; positive lag moves them
-later. Only the selected Az direction is corrected. Integrations shifted
-completely outside the .cor data raise an error, while an integration crossing
-an edge is shortened. XML/SKD are unchanged. Output Epoch is the actual integration start;
+later. Clip partial integrations to the available .cor data. For windows
+entirely outside it, skip frinZ and write a zero field with Length=0 and
+the nominal Epoch. Measured rows use the actual integration start.
 COORDINATE_WINDOW comments retain the nominal coordinate window. With
 output=100, length/skip units are 10 ms, not milliseconds.
 """
@@ -196,15 +196,13 @@ def infer_scan_direction(scan_start, positions, scan_axis="az", offset_scan_time
     )
 
 
-def lag_to_units(lag_ms, scan_half):
+def lag_to_units(lag_ms, scan_half=False):
     """Convert milliseconds to integer frinZ length/skip units."""
-    if not math.isfinite(lag_ms):
-        raise ValueError("--scan-lag-ms には有限の数値を指定してください。")
     units = lag_ms * output / 1000.0
+    if not math.isfinite(units):
+        raise ValueError("--scan-lag-ms には有限の数値を指定してください。")
     if not math.isclose(units, round(units), abs_tol=1e-8):
         raise ValueError(f"--scan-lag-ms は {1000.0 / output:g} ms刻みで指定してください。")
-    if abs(units) >= scan_time * output:
-        raise ValueError("ラグの絶対値はoffsetスキャン全体の長さより小さくしてください。")
     return int(round(units))
 
 
@@ -213,24 +211,17 @@ def apply_scan_lag(tasks, lag_ms, total_length):
 
     -100 ms at 100 samples/s:
       (skip,length) (0,25),(25,50),(75,50),... -> (0,15),(15,50),(65,50),...
-    An interval wholly outside the available data raises an error. A partially
-    overlapping interval is clipped; its original coordinate window is retained.
+    Keep the original row and coordinate window even for zero exposure.
     """
-    units = lag_ms * output / 1000.0
-    if not math.isfinite(units) or not math.isclose(units, round(units), abs_tol=1e-8):
-        raise ValueError(f"ラグは有限かつ {1000.0 / output:g} ms刻みで指定してください。")
-    units = int(round(units))
+    units = lag_to_units(lag_ms)
     adjusted = []
-    for index, task in enumerate(tasks):
+    for task in tasks:
         nominal_skip = task['skip']
-        start = nominal_skip + units
-        end = nominal_skip + task['length'] + units
-        start = max(start, 0.0)
-        end = min(end, total_length)
-        if end <= start:
-            raise ValueError("ラグ補正で積分区間が.corの範囲外になります。"
-                             "欠損点を作らないため停止します。前後に余裕のある相関データが必要です。")
-        adjusted.append(dict(task, skip=start, length=end - start,
+        start = max(nominal_skip + units, 0.0)
+        end = min(nominal_skip + task['length'] + units, total_length)
+        zero_fill = round(end - start) < 1
+        adjusted.append(dict(task, skip=nominal_skip if zero_fill else start,
+                             length=0.0 if zero_fill else end - start, zero_fill=zero_fill,
                              nominal_skip=nominal_skip,
                              nominal_length=task['length']))
     if not adjusted:
@@ -375,35 +366,38 @@ def scan_padding_seconds(scan):
     raise ValueError(f"未対応のoffset XML期間: {duration:g} s（41 sまたは43 sが必要です）。")
 
 
+def can_center_raster(duration, step, scan_half):
+    """Centered windows must land on whole samples and span exactly 40 seconds."""
+    half_width = duration * output / (4 if scan_half else 2)
+    return (0 < step <= duration <= 1.0
+            and math.isclose(round(40 / step) * step, 40, abs_tol=1e-8)
+            and math.isclose(round(step * output), step * output, abs_tol=1e-7)
+            and math.isclose(round(half_width), half_width, abs_tol=1e-7))
+
+
 def offset_tasks_for_scan(scan, offset_scan_time, offset_step_time=None,
-                          scan_half=False, lag_ms=0.0):
+                          scan_half=False, lag_ms=0.0, *, centered_raster=False):
     """Use a centered 40 s traverse with 0.5 s margins to sample both endpoints."""
     padding = scan_padding_seconds(scan)
-    if padding:
+    if padding or centered_raster:
         step = offset_scan_time if offset_step_time is None else offset_step_time
-        if not 0 < step <= offset_scan_time <= 1.0:
-            raise ValueError("43秒XMLでは積分時間は1秒以下、開始刻みは積分時間以下にしてください。")
+        if not can_center_raster(offset_scan_time, step, scan_half):
+            raise ValueError("中心格子では積分時間は1秒以下、開始刻みは積分時間以下で40秒を割り切り、"
+                             "積分窓が相関出力の時間分解能に一致する必要があります。")
         intervals = round(40 / step)
-        if not math.isclose(intervals * step, 40, abs_tol=1e-8):
-            raise ValueError("43秒XMLでは積分開始刻みが40秒を割り切る必要があります。")
         tasks = []
         for i in range(intervals + 1):
             duration = offset_scan_time / 2 if scan_half and i in (0, intervals) else offset_scan_time
             # Physical target grid: -60 to +60 at 3 arcmin/s, centered in 41 s.
             start = 0.5 + i * step - duration / 2
             skip_samples, length_samples = start * output, duration * output
-            if not (math.isclose(skip_samples, round(skip_samples), abs_tol=1e-7) and
-                    math.isclose(length_samples, round(length_samples), abs_tol=1e-7)):
-                raise ValueError("43秒XMLの積分窓は相関出力の時間分解能に一致させてください。")
             tasks.append({'skip': float(round(skip_samples)), 'length': float(round(length_samples))})
     else:
         tasks = make_offset_tasks(offset_scan_time, offset_step_time, scan_half)
-    if padding and abs(lag_ms) > padding * 1000:
-        raise ValueError(f"ラグ {lag_ms:+g} ms が相関用の前後{padding}秒を超えています。全点を保持できません。")
     for task in tasks:
         task['skip'] += padding * output
     adjusted = apply_scan_lag(tasks, lag_ms, xml_scan_duration(scan) * output)
-    if padding:
+    if padding or centered_raster:
         for task in adjusted:
             task['centered_raster'] = True
     return adjusted
@@ -465,6 +459,8 @@ def frinz_batches(tasks, scan_half):
     # integrations every 125 ms form four sequences with a 500 ms stride.
     next_window = {}
     for index, task in enumerate(tasks):
+        if task.get("zero_fill"):
+            continue
         start = round(task["skip"])
         length = round(task["length"])
         if length < 1:
@@ -569,6 +565,7 @@ def run_fringe_steps(step_xml_files, processor="fringe", use_freq_format=False,
 
     # Validate every direction before overwriting any results or invoking frinZ.
     directions = {}
+    center_legacy = False
     if apply_lags:
         if processor != "frinZ":
             raise ValueError("走査ラグ補正はfrinZ処理でのみ使用できます。")
@@ -582,11 +579,19 @@ def run_fringe_steps(step_xml_files, processor="fringe", use_freq_format=False,
                 start = datetime.strptime(scan.find('epoch').text.strip(), '%Y/%j %H:%M:%S')
                 start += timedelta(seconds=float(scan.find('skip').text))
                 if not is_on_scan(scan, on_length):
-                    nominal_start = start + timedelta(seconds=scan_padding_seconds(scan))
+                    padding = scan_padding_seconds(scan)
+                    nominal_start = start + timedelta(seconds=padding)
                     directions[start] = infer_scan_direction(nominal_start, scan_positions, scan_axis)
                     # Validate shifted windows before opening any output files.
-                    offset_tasks_for_scan(scan, offset_scan_time, offset_step_time,
-                                          scan_half, direction_lags[directions[start]])
+                    planned = offset_tasks_for_scan(scan, offset_scan_time, offset_step_time,
+                                                    scan_half, direction_lags[directions[start]])
+                    # A legacy 41 s loop has extra edge samples. When a lag loses
+                    # an edge, use the same ±60' grid for BOTH scan directions.
+                    step = offset_step_time if offset_step_time is not None else offset_scan_time
+                    if (not padding and not center_legacy and any(t['zero_fill'] for t in planned)
+                            and can_center_raster(offset_scan_time, step, scan_half)):
+                        center_legacy = True
+                        print("[INFO] 41秒XMLの範囲外補正: 往復とも±60′の中心格子を使用します。")
         for direction, lag in direction_lags.items():
             if lag != 0 and direction not in directions.values():
                 raise ValueError(f"{scan_axis.title()}方向 {direction:+d} のスキャンがありません。SKDを確認してください。")
@@ -686,24 +691,31 @@ def run_fringe_steps(step_xml_files, processor="fringe", use_freq_format=False,
                         tasks = offset_tasks_for_scan(
                             scan, offset_scan_time, offset_step_time,
                             scan_half=(processor == "frinZ" and scan_half),
-                            lag_ms=direction_lags[directions[scan_start_datetime]] if apply_lags else 0.0)
+                            lag_ms=direction_lags[directions[scan_start_datetime]] if apply_lags else 0.0,
+                            centered_raster=center_legacy)
 
                     if is_offset and apply_lags:
                         direction = directions[scan_start_datetime]
                         lag_ms = direction_lags[direction]
                         if lag_ms != 0:
-                            first = tasks[0]
+                            skipped = sum(task['zero_fill'] for task in tasks)
+                            clipped = sum(0 < task['length'] < task['nominal_length'] for task in tasks)
                             print(f"  [INFO] {scan_axis.title()}方向 {direction:+d} を {lag_ms:+g} ms補正: "
-                                  f"先頭 --length {first['length']:g} --skip {first['skip']:g} "
-                                  f"({first['length'] / output * 1000:g} ms積分)、"
-                                  f"{len(tasks)} 区間を処理。Epochは実積分開始時刻，座標用の補正前窓は別途保持。")
+                                  f"全{len(tasks)}点、短縮積分{clipped}点、範囲外のゼロ埋め{skipped}点。")
                         else:
                             print(f"  [INFO] {scan_axis.title()}方向 {direction:+d} のラグは0 msです。")
 
                     results = run_integrations(cor_file, tasks, processor, use_freq_format,
                                                add_quick_opt, rfi, scan_half and is_offset)
                     for task, fringe_data in zip(tasks, results):
-                        if fringe_data is None:
+                        if task.get('zero_fill'):
+                            # A zero exposure is a fixed grid value, never a measured ON point.
+                            fringe_data = dict(
+                                label=label, source=scan.findtext('object', '').strip() or 'UNKNOWN',
+                                amp=0.0, snr=0.0, phase=0.0, frequency=0.0, noise_level=0.0,
+                                res_delay=0.0, res_rate=0.0, x_az=0.0, x_el=0.0, x_h=0.0,
+                                y_az=0.0, y_el=0.0, y_h=0.0, rfi=0, bp='F', acf='F')
+                        elif fringe_data is None:
                             print(f"  [WARN] {cor_file} (skip={task['skip']}) の結果を解析できませんでした。")
                             continue
                         if processor == "frinZ":
@@ -744,7 +756,8 @@ def main():
             "obs_code ディレクトリに移動して処理します。--only-* を何も指定しない"
             "場合はgico3処理とfringe処理の両方を実行します。\n"
             "方向別ラグは --only-frinZ / --only-frinZ-freq 使用時のみ有効です。"
-            "Az増加・減少それぞれの積分境界を1 ms刻みでずらします（座標用時刻は不変，Epochは実積分時刻）。\n"
+            "座標は補正前の積分窓で決定します。部分的に重なる窓は短縮積分し、"
+            "完全に範囲外の窓はfrinZを省略してゼロ埋めします（Length=0、Epochは補正前）。\n"
             "gico3, fringe, frinZ の各コマンドにPATHが通っている必要があります。"
         ),
         formatter_class=argparse.RawTextHelpFormatter,

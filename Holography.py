@@ -35,7 +35,7 @@ import atexit
 import shlex
 import json
 from holography_mc import (calibrate_amplitude, calibrate_phase, grid_layout, regular_grid_axis, average_grid, aperture_from_beam,
-                           correct_aperture_phase, remove_phase_tilt, noise_sigmas, run_monte_carlo,
+                           correct_aperture_phase, remove_phase_tilt, noise_sigmas, zero_fill_mask, run_monte_carlo,
                            noisy_grids, quadrature_sigma, slice_noise_errors)
 import errno
 import tempfile
@@ -1020,6 +1020,9 @@ def estimate_scan_steps_from_beam(df, cross_levels, scan_axis):
     if rate in df.columns:
         in_leg = np.isclose(df[rate].to_numpy(), 0.0, atol=1e-8)
         samples = samples[in_leg[:-1] & in_leg[1:]]
+    # Nominal times for zero-filled rows can interleave with actual exposures.
+    if np.any(zero_fill_mask(df["Amp"], df["SNR"], df["Length"])):
+        samples = np.diff(np.unique(df[primary].to_numpy()))
     levels = np.abs(np.diff(cross_levels))
     def typical(values):
         valid = np.round(values[(values > 0.01) & (values < 20.0)], 3)
@@ -1096,12 +1099,15 @@ if args.scan_axis == "el" and EVEN_SCAN_EL_OFFSET_ARCMIN != 0.0:
 
 # 較正用ONは中心座標かつ指定した積分時間の点。
 # 既定では中心通過点も含め、--exclude-center-crossings指定時は停止ONのみ。
+zero_filled = zero_fill_mask(df["Amp"], df["SNR"], df["Length"])
+if np.any(zero_filled):
+    print(f"[INFO] ラグ補正範囲外のゼロ埋め: {zero_filled.sum()}点（較正対象外、MCでもゼロ固定）")
 on_mask = ((Az == 0) & (El == 0)
            & np.isclose(df["Length"].to_numpy(), args.on_length,
                         rtol=0.0, atol=1e-6))
 stationary_on_mask = on_mask.copy()
 if args.include_center_crossings:
-    on_mask = (Az == 0) & (El == 0)
+    on_mask = (Az == 0) & (El == 0) & ~zero_filled
 on_amplitude_mask = np.ones(len(df), dtype=bool)
 on_amplitude_label = "Amp閾値なし"
 if args.on_amp_min is not None:
@@ -1163,7 +1169,7 @@ amp_values = np.abs(E)
 phase_values = np.rad2deg(np.angle(E))
 plot_on_idx = on_idx if phase_reference is not None else np.array([], dtype=int)
 fig, (ax_amp, ax_phase) = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
-ax_amp.scatter(time_axis, amp_values, s=3, c="0.65", alpha=0.45,
+ax_amp.scatter(time_axis[~zero_filled], amp_values[~zero_filled], s=3, c="0.65", alpha=0.45,
                rasterized=True, label="All measurements")
 ax_amp.scatter(time_axis[plot_on_idx], amp_values[plot_on_idx], s=48,
                marker="^", facecolors="black", edgecolors="black", linewidths=1.0,
@@ -1174,7 +1180,7 @@ ax_amp.set_ylabel("ON-calibrated amplitude" if integrated_beam else "Raw amplitu
 ax_amp.grid(True, alpha=0.25)
 
 
-ax_phase.scatter(time_axis, phase_values, s=3, c="0.65", alpha=0.45,
+ax_phase.scatter(time_axis[~zero_filled], phase_values[~zero_filled], s=3, c="0.65", alpha=0.45,
                  rasterized=True, label="All measurements")
 ax_phase.scatter(time_axis[plot_on_idx], phase_values[plot_on_idx], s=48,
                  marker="^", facecolors="black", edgecolors="black", linewidths=1.0,
@@ -1226,7 +1232,7 @@ if OFFSET_LIMIT_ARCMIN is not None:
 valid_scan_mask = np.ones(len(Az), dtype=bool)
 is_center = (Az == 0) & (El == 0)
 
-if AUTO_SPACE_ALIGN:
+if AUTO_SPACE_ALIGN or np.any(is_center & zero_filled[measurement_indices]):
     # Keep all moving center crossings; never put stationary ON back into the map.
     valid_scan_mask = raster_mask.copy()
 elif np.sum(is_center) > 1:
@@ -1960,6 +1966,7 @@ if args.slice_error_trials and (GENERATE_SLICES or make_aperture_slices):
     if integrated_beam:
         sigma_used = quadrature_sigma(df["Amp"].to_numpy()[used_indices],
                                       df["SNR"].to_numpy()[used_indices], "mean-amplitude")
+        sigma_used[zero_filled[used_indices]] = 0.0
     else:
         sigma_used, imputed = noise_sigmas(df["Amp"].to_numpy()[used_indices],
                                          df["SNR"].to_numpy()[used_indices],
@@ -2362,8 +2369,9 @@ if args.mc_trials:
         df["Amp"].to_numpy()[used_indices], df["SNR"].to_numpy()[used_indices],
         df["Length"].to_numpy()[used_indices], snr_definition=args.mc_snr_definition)
     mc_sigma[used_indices] = sigma_used
-    starts = mc_input_times[used_indices]
-    ends = starts + df["Length"].to_numpy()[used_indices]
+    exposures = used_indices[~zero_filled[used_indices]]
+    starts = mc_input_times[exposures]
+    ends = starts + df["Length"].to_numpy()[exposures]
     overlap_count = int(np.count_nonzero(starts[1:] < np.maximum.accumulate(ends)[:-1] - 1e-6))
     if overlap_count:
         print(f"[WARN] MC: 積分区間の重なる点が{overlap_count}点あります。"

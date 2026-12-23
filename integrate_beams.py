@@ -8,7 +8,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-from holography_mc import calibrate_amplitude, calibrate_phase
+from holography_mc import calibrate_amplitude, calibrate_phase, zero_fill_mask
 
 
 def read_and_calibrate(path, args):
@@ -30,13 +30,14 @@ def read_and_calibrate(path, args):
     # SNR is noise metadata, not an integration weight. Missing/zero SNR must
     # not discard an otherwise valid complex-field measurement.
     invalid = {"Epoch": data["Epoch"].isna().to_numpy()}
+    zero_filled = zero_fill_mask(data.Amp, data.SNR, data.Length)
     for column in required[1:]:
         if column == "SNR":
             continue
         values = data[column].to_numpy()
         bad = ~np.isfinite(values)
         if column == "Length":
-            bad |= values <= 0
+            bad |= (values <= 0) & ~zero_filled
         elif column == "Amp":
             bad |= values < 0
         invalid[column] = bad
@@ -49,7 +50,7 @@ def read_and_calibrate(path, args):
     if problems:
         raise ValueError("入力値が不正です（ヘッダーを1行目として表示）: " + "; ".join(problems))
     data = data.sort_values("Epoch").copy()
-    center = (data.Az_Offset == 0) & (data.El_Offset == 0)
+    center = (data.Az_Offset == 0) & (data.El_Offset == 0) & (data.Length > 0)
     stationary = center & np.isclose(data.Length, args.on_length, rtol=0, atol=1e-6)
     selected = stationary.copy() if args.exclude_center_crossings else center.copy()
     if args.on_amp_min is not None:
@@ -74,6 +75,8 @@ def read_and_calibrate(path, args):
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         sigma[valid] = np.sqrt(2 / np.pi) * amplitude[valid] / snr[valid]
     valid &= np.isfinite(sigma) & (sigma > 0)
+    sigma[lengths == 0] = 0.0
+    valid |= lengths == 0
     sigma[~valid] = np.nan
     estimated = 0
     for index in np.flatnonzero(~valid):
@@ -124,7 +127,9 @@ def integrate(args):
     rows = []
     for (az_cell, el_cell), group in data.groupby(["Az_cell", "El_cell"], sort=True):
         exposure = group.Length.sum()
-        weights = group.Length.to_numpy() / exposure
+        # A cell with no exposure in any input stays on the grid with zero field.
+        weights = group.Length.to_numpy() / exposure if exposure else np.zeros(len(group))
+        measured = group.loc[group.Length > 0]
         field = np.sum(weights * group.field.to_numpy())
         noise_known = np.isfinite(group.sigma.to_numpy()).all()
         sigma = np.sqrt(np.sum((weights * group.sigma.to_numpy()) ** 2))
@@ -135,7 +140,7 @@ def integrate(args):
                          El_Offset=args.grid_origin[1] + el_cell * args.grid_step[1],
                          Beam_State="on_calibrated", Antenna_m=args.antenna,
                          Grid_Az_arcmin=args.grid_step[0], Grid_El_arcmin=args.grid_step[1],
-                         N_samples=len(group), N_files=group.source.nunique(),
+                         N_samples=len(measured), N_files=measured.source.nunique(),
                          Noise_known=bool(noise_known)))
     output.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(rows).to_csv(output, index=False, float_format="%.15g")
